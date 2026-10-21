@@ -10,6 +10,10 @@
 
 #include "stm32f10x.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* I2C pin definitions */
 #define I2C_SCL_PORT     GPIOB
 #define I2C_SCL_PIN      GPIO_Pin_6
@@ -40,5 +44,14 @@ uint8_t I2C_ReadReg(uint8_t devAddr, uint8_t reg, uint8_t *data);
 uint8_t I2C_ReadMulti(uint8_t devAddr, uint8_t reg, uint8_t *data, uint16_t len);
 uint8_t I2C_ReadReg16(uint8_t devAddr, uint8_t reg, uint16_t *data);
 uint8_t I2C_ReadReg32(uint8_t devAddr, uint8_t reg, uint32_t *data);
+
+/* ---- 16-bit register address versions (VL53L4CX) ---- */
+/* Protocol: START, addr+W, regH, regL, [data...] / repeated-start read */
+uint8_t I2C_WriteMulti16(uint8_t devAddr, uint16_t reg, uint8_t *data, uint16_t len);
+uint8_t I2C_ReadMulti16(uint8_t devAddr, uint16_t reg, uint8_t *data, uint16_t len);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __I2C_H */

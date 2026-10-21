@@ -19,11 +19,13 @@ target_compile_options(${PROJECT_NAME} PUBLIC
         -ggdb
       >
       $<$<COMPILE_LANGUAGE:CXX>: 
-        -std=gnu11
+        -std=gnu++14
+        -fno-rtti
+        -fno-exceptions
+        -fno-threadsafe-statics
         -fstack-usage
         -Wall
         -Wextra
-        -Wpedantic
         -Wno-unused-parameter
         -O0
         -g3
@@ -59,11 +61,13 @@ target_compile_options(${PROJECT_NAME} PUBLIC
         -Os
       >
       $<$<COMPILE_LANGUAGE:CXX>: 
-        -std=gnu11
+        -std=gnu++14
+        -fno-rtti
+        -fno-exceptions
+        -fno-threadsafe-statics
         -fstack-usage
         -Wall
         -Wextra
-        -Wpedantic
         -Wno-unused-parameter
         -Os
       >
@@ -135,8 +139,7 @@ target_link_options(${PROJECT_NAME} PUBLIC
     $<$<CONFIG:Debug>: 
         -T${CMAKE_CURRENT_BINARY_DIR}/stm32f103x8_flash.ld
         -Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/light.map
-        -u
-        _printf_float
+        -Wl,--gc-sections
         --specs=nosys.specs
         -Wl,--start-group
         -lc
@@ -152,8 +155,7 @@ target_link_options(${PROJECT_NAME} PUBLIC
     $<$<CONFIG:Release>: 
         -T${CMAKE_CURRENT_BINARY_DIR}/stm32f103x8_flash.ld
         -Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/light.map
-        -u
-        _printf_float
+        -Wl,--gc-sections
         --specs=nosys.specs
         -Wl,--start-group
         -lc

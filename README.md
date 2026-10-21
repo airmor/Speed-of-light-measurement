@@ -1,229 +1,226 @@
-# 光速测量实验 — STM32F103C8T6 + VL53L0X
+# 光速测量实验 — STM32F103C8T6 + VL53L4CX
 
-利用 VL53L0X 飞行时间 (Time-of-Flight) 激光测距传感器，测量光在不同介质中的传播速度和折射率。
+利用 VL53L4CX 多目标飞行时间 (Time-of-Flight) 激光传感器，测量光在空气中的传播速度和介质折射率。
+
+> **分支说明**：`main` 分支为 VL53L0X 版本（单目标），`vl53l4cx` 分支为当前版本——使用 ST 官方 ULD 驱动，支持最多 4 目标同时检测，专为"透过介质的透射光 vs 前表面反射干扰"场景设计。
 
 ## 实验原理
 
-VL53L0X 传感器发射 940nm 激光脉冲，通过 SPAD 雪崩二极管接收反射光，测量往返飞行时间 $t$，内部按 $d = c_0 \cdot t / 2$（$c_0$ 为真空光速）转换为距离。
+VL53L4CX 发射 940nm 激光脉冲，SPAD 阵列对回波做**光子直方图计数**，单次测量可分离视场内最多 4 个独立反射目标。
+
+### 多回波物理模型（本实验的核心）
+
+光穿过介质打到反射板时，传感器同时收到多个回波：
+
+```
+回波①  介质前表面反射 — 只走空气，距离显示为前表面位置（干扰）
+回波②  透射光穿过介质 → 反射板 → 再穿回（要测的）
+回波③  介质内部多次反射（极弱，通常检测不到）
+```
+
+关键物理事实：**反射板是光路终点，透射回波必然是最远的有效目标**。程序自动选取"有效状态中距离最远的目标"，天然排除前表面干扰——无需猜测哪个是 Target[1]（目标数量会随介质/角度变化，位置不保证有序）。
 
 ### 空气中光速
 
-在已知距离 $d_{actual}$ 处放置反射板，读取传感器示值 $d_{sensor}$：
+在已知距离 $d$ 处放反射板，传感器内部按 $d = c_0 t/2$ 用真空光速换算距离。对"已知距离 vs 往返时间"做线性回归：
 
-$$d_{sensor} = \frac{c_0}{c_{air}} \cdot d_{actual}$$
+$$t = \frac{2}{c} \cdot d \quad\Rightarrow\quad c = \frac{2}{\text{斜率}}$$
 
-对多组数据做线性回归，斜率 $a = c_0 / c_{air}$，则 $c_{air} = c_0 / a$。
+往返时间由示值距离反算：$t = 2d / c_0$（皮秒级，100mm 对应 ~667ps）。
 
 ### 介质折射率
 
-先测空气路径参考值 $d_{ref}$，再放入厚度 $L$ 的介质测得 $d_{med}$：
+空气参考 $d_{ref}$ → 放入厚度 $L$ 介质测得 $d_{med}$（显示距离虚增，因为介质中光更慢）：
 
-$$\Delta d = d_{med} - d_{ref} = L \cdot (n - 1)$$
+$$n = 1 + \frac{d_{med} - d_{ref}}{L}, \qquad v = \frac{c_0}{n}$$
 
-$$n = 1 + \frac{\Delta d}{L}, \quad v = \frac{c_0}{n}$$
+程序内置合理性检查：$\Delta d$ 必须满足 $0 < \Delta d < 0.7L$（对应 $n < 1.7$），否则报错（说明目标选取错误或测量异常）。
+
+## 高精度测量策略
+
+数据稳定性的三个层次：
+
+| 层 | 手段 | 参数 |
+|----|------|------|
+| 硬件积分 | Timing Budget = **200ms**（最长档） | 5Hz 硬件刷新率，光子积累最大化，直方图峰最尖锐 |
+| 距离模式 | **LONG** 模式 | 最长测距 + 完整多目标直方图处理 |
+| 软件滤波 | **截尾均值**：N 次采样排序，丢弃两端各 25%，平均中间 50% | 默认 N=32；跳变值只要少于 25% 完全不影响结果 |
+
+单次完整读数 ~7 秒（32 样本 × 200ms）。串口输出的 `spr`（中间 50% 样本极差）是稳定性指标：正常 < 3mm，> 10mm 说明目标不稳。
+
+**信号强度诊断**：每个目标带 `sig`（kcps 千光子/秒）。反射板（反光膜）的信号强度应比前表面回波强数倍——若透射目标 `sig` 过低，该数据点应作废。
 
 ## 硬件连接
 
-| VL53L0X | STM32F103C8T6 | 说明 |
-|---------|---------------|------|
-| VIN     | 3.3V          | 电源 |
-| GND     | GND           | 地 |
-| SCL     | PB6           | I2C 时钟 (软件 I2C) |
-| SDA     | PB7           | I2C 数据 (软件 I2C) |
-| GPIO1   | PA1           | 中断输出 (数据就绪时拉低) |
-| XSHUT   | PB0           | 关断控制 (高=工作 低=关断) |
+| VL53L4CX | STM32F103C8T6 | 说明 |
+|----------|---------------|------|
+| VIN | 3.3V | 电源 |
+| GND | GND | 地 |
+| SCL | PB6 | I2C 时钟（软件 I2C，~330kHz 快速模式）|
+| SDA | PB7 | I2C 数据 |
+| GPIO1 | PA1 | 中断输出（预留，当前用 I2C 轮询）|
+| XSHUT | PB0 | 关断控制（高=工作，上电自动复位传感器）|
 
-| SPI LCD (ST7789) | STM32 | 说明 |
-|------------------|-------|------|
-| GND  | GND  | 地 |
-| VCC  | 3.3V | 电源 |
-| SCL  | PA5  | SPI1 时钟 |
-| SDA  | PA7  | SPI1 数据 (MOSI) |
-| RES  | PA8  | 复位 (低有效) |
-| DC   | PA3  | 数据/命令 |
-| CS   | PA4  | 片选 (低有效) |
-| BLK  | PB1  | 背光 (高=开) |
+| SPI LCD (ST7789 2.8" 240×320) | STM32 | 说明 |
+|-------------------------------|-------|------|
+| GND | GND | 地 |
+| VCC | 3.3V | 电源 |
+| SCL | PA5 | SPI1 时钟 |
+| SDA | PA7 | SPI1 数据 (MOSI) |
+| RES | PA8 | 复位（低有效）|
+| DC | PA3 | 数据/命令 |
+| CS | PA4 | 片选（低有效）|
+| BLK | PB1 | 背光（高=开）|
 
 | 其他 | STM32 | 说明 |
 |------|-------|------|
-| USB-TTL RX | PA9 (TX) | UART 输出 |
-| USB-TTL TX | PA10 (RX) | UART 输入 |
-| LED  | PC13  | 板载 LED (状态指示) |
-| 按键 | PA0   | 触发单次测量 (可选) |
+| USB-TTL RX | PA9 (TX) | 串口输出 115200 8N1 |
+| USB-TTL TX | PA10 (RX) | 串口输入 |
+| LED | PC13 | 板载 LED（测量时翻转）|
 
-> I2C 引脚需外接 4.7kΩ 上拉电阻至 3.3V。
+> **无需外部上拉电阻**：I2C 驱动为推挽输出 + 方向切换架构（非开漏），SCL/SDA 直连即可。调试口 SWDIO=PA13 / SWCLK=PA14 保持空闲。
 
 ## 项目结构
 
 ```
 light/
-├── CMakeLists.txt           # CMake 主配置
-├── CMakePresets.json        # CMake 预设 (Debug/Release)
-├── stm32f103x8_flash.ld     # 链接脚本 (64K Flash, 20K RAM)
-├── Src/                     # 源文件
-│   ├── main.c               # 主程序 (测量逻辑 + 命令解析)
-│   ├── delay.c              # SysTick 延时 + millis()
-│   ├── i2c.c                # 软件 I2C (bit-bang, PB6/PB7)
-│   ├── vl53l0x.c            # VL53L0X ToF 传感器驱动
-│   ├── uart.c               # USART1 驱动 (PA9/PA10, 115200 8N1)
-│   ├── stm32f10x_it.c       # 中断处理
-│   ├── system_stm32f10x.c   # 系统初始化 (CMSIS)
-│   ├── startup_stm32f103xx.S # 启动代码 (GCC)
-│   ├── syscall.c            # newlib 系统调用
-│   └── sysmem.c             # newlib 内存
-├── Inc/                     # 头文件
-│   ├── delay.h, i2c.h, uart.h
-│   ├── vl53l0x.h, vl53l0x_def.h
-│   ├── stm32f10x_conf.h, stm32f10x_it.h
-├── Libraries/               # STM32 标准外设库 + CMSIS
-├── cmake/                   # CMake 构建配置
-│   ├── files.cmake          # 源文件列表
-│   ├── flags.cmake          # 编译选项
-│   ├── gcc-arm-none-eabi.cmake # 工具链
-│   └── target.cmake         # 目标定义
-└── tools/
-    ├── analyze.py           # Python 数据采集与分析
-    └── requirements.txt     # Python 依赖
+├── CMakeLists.txt            # CMake 主配置（ULD 告警放宽、include 路径）
+├── CMakePresets.json         # Debug / Release 预设
+├── stm32f103x8_flash.ld      # 链接脚本（栈检查 2KB）
+├── flash.bat                 # ST-Link 一键烧录脚本（自动找 Release/Debug）
+├── Src/
+│   ├── main.c                # 主程序：命令解析 + 截尾均值滤波 + LCD 布局
+│   ├── i2c.c                 # 软件 I2C 快速模式（直接 CRL 寄存器方向切换）
+│   ├── uart.c                # USART1 + 迷你 printf（无浮点，省 7KB flash）
+│   ├── lcd.c                 # ST7789 驱动 + 8×16 字库
+│   ├── delay.c               # SysTick 1ms + millis()（HCLK 72MHz 时基）
+│   ├── stm32f10x_it.c        # 中断向量
+│   ├── system_stm32f10x.c / startup_stm32f103xx.S / syscall.c / sysmem.c
+├── Inc/                      # delay.h i2c.h uart.h lcd.h stm32f10x_conf.h ...
+├── VL53L4CX_ULD/             # ST 官方超轻量驱动（22 个文件，C++）
+│   ├── vl53l4cx_api*.cpp     #   API 层（init/校准/预设模式）
+│   ├── vl53l4cx_core*.cpp    #   核心状态机 + 寄存器流
+│   ├── vl53l4cx_hist_*.cpp   #   直方图多目标分离算法
+│   ├── vl53l4cx_nvm.cpp      #   出厂校准数据读取
+│   ├── vl53l4cx_wait.cpp     #   超时轮询
+│   ├── vl53l4cx_platform_stm32.cpp  # ★ 移植的平台层（I2C/时基/XSHUT）
+│   ├── vl53l4cx_sensor.cpp/h # ★ C 封装（L4_Init/Poll/最远目标选择）
+│   └── vl53l4cx_class.h      #   修改过的类头（剥离 Arduino 依赖）
+├── Libraries/                # STM32 标准外设库 + CMSIS
+├── cmake/                    # files.cmake / flags.cmake / 工具链
+└── tools/                    # monitor.py 实时监控 / analyze.py 离线分析
 ```
 
-## 编译方法
+★ 标记的三个文件是移植核心——其余 ULD 文件与 [stm32duino/VL53L4CX](https://github.com/stm32duino/VL53L4CX) 逐字节一致。
 
-### 使用 STM32CubeIDE for VS Code Extension (推荐)
+## 编译与烧录
 
-1. 在 VS Code 中打开 `light/` 文件夹
-2. 确保已安装 STM32CubeIDE for VS Code Extension
-3. 选择构建配置: Debug 或 Release
-4. 点击 Build (或 `Ctrl+Shift+B`)
-5. Build 后自动生成 `build/Debug/light.hex`
+### 编译（STM32CubeIDE for VS Code 扩展）
 
-### ST-Link 烧录
+1. VS Code 打开 `light/` 文件夹
+2. 构建配置选 **Release**（`-Os`，Flash 占用 75%）
+3. `Ctrl+Shift+B` 构建，生成 `build/Release/light.elf/.hex`
 
-**方法一: 一键烧录脚本 (推荐)**
+> Flash 用量 ~48KB/64KB。Debug 构建（-O0）会溢出 64KB，请用 Release。
 
-Build 完成后，双击项目根目录的 `flash.bat`，自动通过 ST-Link 烧录。
+### 烧录（ST-Link，SWD）
 
-**方法二: 命令行**
+**一键脚本**：双击 `flash.bat`（自动优先烧 Release 产物，回退 Debug）。
+
+**命令行**：
 
 ```bash
-# 使用 STM32CubeProgrammer CLI (SWD 方式)
-"C:\Users\airmor\AppData\Local\stm32cube\bundles\programmer\2.23.0\bin\STM32_Programmer_CLI.exe" ^
-  -c port=swd -w build/Debug/light.elf -v -Rst
+"C:\...\STM32_Programmer_CLI.exe" -c port=swd -w build/Release/light.elf -v -Rst
 ```
 
-**方法三: STM32CubeProgrammer GUI**
+**接线**：SWDIO→PA13，SWCLK→PA14，GND→GND（3.3V 板子已供电可不接）。
 
-1. 打开 STM32CubeProgrammer
-2. 左上角选择 ST-LINK，点击 Connect
-3. 右侧 File Browser 加载 `build/Debug/light.elf`
-4. 点击 Download 烧录
+## 串口命令（115200 8N1）
 
-**ST-Link 接线:**
-
-| ST-Link | STM32F103C8T6 |
-|---------|---------------|
-| SWDIO   | PA13 (SWDIO) |
-| SWCLK   | PA14 (SWCLK) |
-| GND     | GND |
-| 3.3V    | 3.3V (可选, 如板子已供电则不接) |
-
-### 命令行编译 (需手动配置工具链)
-
-```bash
-mkdir build && cd build
-cmake .. -G Ninja -DCMAKE_BUILD_TYPE=Debug
-ninja
-```
-
-## 串口命令 (115200 8N1)
+上电自动开始连续测量（约 1 秒一个滤波读数，LCD 同步显示）。
 
 | 命令 | 说明 |
 |------|------|
-| `HELP` | 显示帮助 |
-| `INFO` | 传感器信息 |
-| `CONT` | 连续测量模式 (每 500ms 输出距离) |
-| `STOP` | 停止连续模式 |
-| `AIR` | 进入空气光速测量模式 |
-| `MEAS <mm>` | 在已知距离 `<mm>` 处采集数据点 |
-| `CALC` | 线性回归计算光速 |
-| `CLEAR` | 清空已采集数据 |
-| `MEDIUM` | 进入介质折射率测量模式 |
-| `REF` | 采集空气参考值 |
-| `MAT <mm>` | 放入厚度 `<mm>` 的介质并测量 |
-| `AVG <n>` | 设置每次测量的平均次数 (默认 10) |
+| `HELP` | 帮助 |
+| `CONT` / `STOP` | 连续测量 开/关 |
+| `MEAS <mm>` | 空气光速：在已知距离处采集数据点 |
+| `CALC` | 线性回归 → 光速 + 误差 |
+| `CLEAR` | 清空空气数据 |
+| `REF` | 介质测量：采空气参考（无介质时执行）|
+| `MAT <mm>` | 介质测量：放入厚度 L 介质后执行 → 折射率 |
+| `AVG <n>` | 过采样次数 3~50（默认 32）|
 
-## Python 实时监控 (推荐)
+### 输出格式
 
-```bash
-pip install pyserial numpy matplotlib
-
-# 实时监控 (自动检测串口, 打开实时图表)
-python tools/monitor.py
-
-# 指定串口 + 自动启动连续测量
-python tools/monitor.py --port COM3 --cont
-
-# 空气光速测量引导流程
-python tools/monitor.py --port COM3 --air
 ```
+CONT,156,1040,520,tgts=2,t0=52mm/s0/sig15kcps,t1=156mm/s0/sig240kcps,spr=2,avg=32
+      │    │    │         │        │                    │                 └过采样数
+      │    │    │         │        │                    └中间50%样本极差(稳定性)
+      │    │    │         │        └各目标: 距离/状态/信号强度
+      │    │    │         └目标数
+      │    │    └单程时间 ps
+      │    └往返时间 ps
+      └滤波后距离 mm
 
-实时监控功能:
-- 左图: 往返时间 vs 距离 散点图 + 线性回归拟合线 (实时计算光速)
-- 右图: 连续测量实时波形
-- 终端: 实时显示所有串口数据, 可输入命令控制 STM32
-- 输入 `save` 保存数据, `clear` 清空, `quit` 退出
-
-## Python 数据分析 (离线)
-
-```bash
-# 交互模式
-python tools/analyze.py --port COM3
-
-# 空气光速测量
-python tools/analyze.py --port COM3 --air
-
-# 介质折射率测量
-python tools/analyze.py --port COM3 --medium
-
-# 分析已有 CSV 数据
-python tools/analyze.py --plot air_data_20260101_120000.csv
+DATA,<已知mm>,<示值mm>,<往返ps>,<单程ps>          # MEAS 采集点
+RESULT_AIR,<斜率>,<截距>,<光速m/s>,<误差%>        # CALC 结果
+RESULT_MED,<厚度>,<t_ref>,<t_med>,<n>,<v_m/s>     # MAT 结果
 ```
 
 ## 测量步骤
 
-### 空气中光速
+### 空气光速（每点 ~7 秒）
 
-1. 将 VL53L0X 固定，前方放置反射板 (白纸或漫反射面)
-2. 用直尺/千分尺测量传感器到反射板的距离
-3. 依次在不同距离 (如 50, 100, 150, 200, 250, 300 mm) 采集数据
-4. 执行 `CALC` 得到光速测量值和误差
-5. Python 脚本自动绘制拟合图和残差图
+1. 传感器固定，前方放反射板（反光膜最佳，白纸亦可）
+2. 在 5~6 个不同距离（如 100/150/200/250/300mm）依次 `MEAS <距离>`
+3. `CALC` → 光速值 + 相对误差（典型 < 1%）
+4. 观察 `spr` 和 `sig`：`spr`<3mm 且 `sig` 数百 kcps 为优质数据点
 
 ### 介质折射率
 
-1. 先在空气路径下执行 `REF` 采集参考值
-2. 在光路中放入已知厚度的介质 (水槽、玻璃块等)
-3. 执行 `MAT <厚度>` 测量并计算折射率
-4. 可测量的介质：水 (n≈1.33)、石蜡油 (n≈1.47)、亚克力 (n≈1.49) 等
+1. **未放介质**时执行 `REF`（采空气参考）
+2. 光路中放入已知厚度 L 的介质（水槽/玻璃块，尽量贴住传感器）
+3. `MAT <L>` → 折射率 n + 介质光速
+4. `Δd` 异常（≤0 或 >0.7L）会报错并拒绝输出——此时检查目标选择
 
-## 参考数据
+### 建议介质
 
-| 介质 | 折射率 (理论) | 介质 | 折射率 (理论) |
-|------|-------------|------|-------------|
-| 空气 | 1.0003 | 水 | 1.333 |
-| 石蜡油 | 1.473 | 亚克力 | 1.48 |
-| 冕牌玻璃 | 1.52 | 火石玻璃 | 1.62 |
+| 介质 | 理论 n |
+|------|--------|
+| 水 | 1.333 |
+| 石蜡油 | 1.473 |
+| 亚克力 | 1.48~1.49 |
+| 冕牌玻璃 | 1.52 |
 
-真空光速 $c_0 = 299{,}792{,}458$ m/s
+## 软件架构要点（开发者）
 
-## 注意事项
+- **软件 I2C（~330kHz 快速模式）**：规避 F103 硬件 I2C 著名 errata；SDA 方向切换用直接 CRL 寄存器写（~30 周期 vs GPIO_Init ~150 周期）；16 位寄存器地址（VL53L4CX 格式：regH, regL 大端）
+- **无全局 C++ 构造**：传感器对象 placement new 到静态缓冲（aligned 8），避免链接器拖入 atexit/malloc/new-delete 全套（省 ~2.5KB）
+- **迷你 UART_Printf**：自实现 %d/%u/%x/%s/%c/%lu，绕开 newlib vsnprintf 无条件链接的 ~7KB dtoa 浮点代码；浮点输出用 `fmt_float` 定点格式化（×10^n 手动转换）
+- **LCD 防闪烁**：静态布局只画一次，数值区域局部 FillRect 覆盖更新
+- **C/C++ 混链**：main.c 纯 C，ULD 是 C++；接口层 `extern "C"`（vl53l4cx_sensor.h），链接 `-lstdc++ -lsupc++`
+- **XSHUT 复位**：L4_Init 里拉低 10ms → 拉高等 1.5s（数据手册要求 1.2s 启动）→ WaitDeviceBooted → DataInit → LONG 模式 → 200ms TB → StartMeasurement
 
-- 介质应紧贴传感器放置，避免表面反射干扰
-- 每次测量取多次平均 (`AVG` 命令设置) 以降低噪声
-- 传感器量程 2m，建议在 30mm~500mm 范围内测量
-- I2C 引脚必须有上拉电阻，否则通信失败
-- 软件 I2C 速率约 100kHz，适合 VL53L0X 的通信需求
+## 已知约束
+
+- Flash 75% / RAM 71%（含 2KB 栈检查 + 512B 堆检查）：功能已收敛，加新特性前先看余量
+- GPIO1（PA1）已预留中断输入但未启用——数据就绪用 I2C 轮询（每 ~200μs）；若要提速可改中断驱动
+- `VL53L4CX_MultiRangingData_t` 为静态全局（不在栈上），栈峰值来自 ULD 调用链，已验证 2KB 检查下无溢出
+
+## 上位机工具
+
+```bash
+pip install pyserial numpy matplotlib
+
+python tools/monitor.py --port COM3      # 实时监控 + 动态绘图
+python tools/analyze.py --plot xxx.csv   # 离线分析
+```
+
+> monitor.py 的解析格式仍是 VL53L0X 时代的 3 字段 `CONT,d,t`；当前固件输出扩展字段（tgts/t0/t1/spr），图表可用但新增字段未显示——待更新。
 
 ## 参考
 
-- [PhysicsOpenLab - Light Speed Measure with ToF Sensor](https://physicsopenlab.org/2018/09/21/light-speed-measure-with-a-time-of-flight-tof-sensor/)
-- ST VL53L0X Datasheet (UM2139)
+- [PhysicsOpenLab — Light Speed Measure with ToF Sensor](https://physicsopenlab.org/2018/09/21/light-speed-measure-with-a-time-of-flight-tof-sensor/)
+- [stm32duino/VL53L4CX](https://github.com/stm32duino/VL53L4CX)（ULD 驱动来源）
+- [UM2923 — VL53L4CX ULD 用户手册](https://www.st.com/resource/en/user_manual/um2923-a-guide-to-using-the-vl53l4cx-timeofflight-sensor-with-extended-distance-measurement-stmicroelectronics.pdf)
+- [VL53L4CX Datasheet](https://www.st.com/resource/en/datasheet/vl53l4cx.pdf)

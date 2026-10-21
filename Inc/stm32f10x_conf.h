@@ -11,9 +11,9 @@
 #include "stm32f10x_gpio.h"
 #include "stm32f10x_rcc.h"
 #include "stm32f10x_usart.h"
-#include "stm32f10x_tim.h"
 #include "stm32f10x_spi.h"
 /* Note: stm32f10x_i2c.h NOT included - we use software I2C (bit-bang) */
+/* Note: stm32f10x_tim.h NOT included - TIM peripheral unused */
 #include "misc.h"   /* NVIC and SysTick support */
 
 /* Exported types ------------------------------------------------------------*/

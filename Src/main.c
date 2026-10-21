@@ -1,43 +1,29 @@
 /**
  * @file    main.c
- * @brief   光速测量实验 — 输出光的往返飞行时间
- *          STM32F103C8T6 + VL53L0X Time-of-Flight 传感器
+ * @brief   光速测量实验 — VL53L4CX 多目标版
+ *          STM32F103C8T6 + VL53L4CX Time-of-Flight 传感器
  *
  * @par 实验原理
- *   VL53L0X 测量 940nm 激光脉冲的往返飞行时间 t，内部按
- *   d = c₀ × t / 2  (c₀ = 真空光速) 转换为距离 (mm)。
+ *   VL53L4CX 输出最多 4 个目标的回波。透过介质时:
+ *     Target(近) = 介质前表面反射 (只走空气, 干扰)
+ *     Target(远) = 穿过介质打到反射板的透射光 (要测的)
+ *   本程序自动选取 "有效状态中最远的目标" 作为测量值。
  *
- *   本程序从距离反算往返时间:
- *     t = 2 × d / c₀  (单位: 皮秒 ps)
+ *   时间换算: t = 2 × d / c₀ (ps), c₀ = 0.299792458 mm/ps
  *
- *   - 空气中光速:
- *     在已知距离 d 处放置反射板，测得往返时间 t。
- *     绘制 d vs t，斜率 = 2/c → c = 2 / 斜率
- *
- *   - 介质折射率:
- *     先测空气路径往返时间 t_ref，再放入介质测 t_med。
- *     n = t_med / t_ref
+ *   空气光速: 已知距离 d vs 时间 t 回归, 斜率 = 2/c → c = 2/斜率
+ *   介质折射率: n = 1 + (d_med - d_ref) / L
  *
  * @par 串口命令 (115200 8N1)
- *   HELP          - 显示帮助
- *   INFO          - 显示传感器信息
- *   CONT          - 连续测量 (每 500ms 输出 往返时间)
- *   STOP          - 停止连续模式
- *   AIR           - 空气光速测量模式
- *     MEAS <mm>   -   在已知距离 <mm> 处采集数据点
- *     CALC        -   线性回归计算光速
- *     CLEAR       -   清空数据
- *   MEDIUM        - 介质折射率测量模式
- *     REF         -   采集空气参考 (往返时间)
- *     MAT <mm>    -   放入厚度 <mm> 的介质, 计算折射率
- *   AVG <n>       - 设置平均次数 (默认 10)
+ *   CONT / STOP / MEAS <mm> / CALC / CLEAR / REF / MAT <mm> / AVG <n>
+ *   上电自动开始连续测量。
  */
 #include "stm32f10x.h"
 #include "delay.h"
 #include "i2c.h"
 #include "uart.h"
-#include "vl53l0x.h"
 #include "lcd.h"
+#include "vl53l4cx_sensor.h"
 #include <string.h>
 #include <stdlib.h>
 
@@ -45,23 +31,18 @@
 extern uint32_t millis(void);
 
 /* ---- 硬件引脚 ---- */
-/* LED: PC13 (低电平点亮) */
-/* Button: PA0 (按下接地, 内部上拉) */
-/* I2C: PB6=SCL, PB7=SDA */
-/* UART: PA9=TX, PA10=RX */
-
-/* ---- 传感器设备 ---- */
-static VL53L0X_Dev_t tof_dev;
+/* LED: PC13 | I2C: PB6/PB7 | UART: PA9/PA10 | LCD: SPI1+PA3/PA4/PA8/PB1 */
+/* XSHUT: PB0 (由 L4 驱动) | GPIO1: PA1 (未用, I2C 轮询) */
 
 /* ---- 测量参数 ---- */
-static uint8_t  avg_count = 10;       /* 每次测量的平均次数 */
-static uint8_t  continuous_mode = 1;  /* 连续测量模式标志 (上电默认开启) */
+static uint8_t  avg_count = 32;       /* 每次测量的过采样次数 (AVG 命令可调) */
+static uint8_t  continuous_mode = 1;  /* 上电自动连续测量 */
 
 /* ---- 空气光速测量数据 ---- */
 #define MAX_DATA_POINTS  64
 static uint16_t air_known[MAX_DATA_POINTS];   /* 已知距离 (mm) */
-static uint32_t air_time[MAX_DATA_POINTS];     /* 往返时间 (ps) */
-static uint8_t  air_count = 0;                /* 数据点数 */
+static uint32_t air_time[MAX_DATA_POINTS];    /* 往返时间 (ps) */
+static uint8_t  air_count = 0;
 
 /* ---- 介质折射率测量数据 ---- */
 static uint32_t medium_ref_time = 0;  /* 空气参考往返时间 (ps) */
@@ -75,48 +56,198 @@ static uint8_t  medium_ref_valid = 0;
 /*  时间换算                                                     */
 /* ============================================================ */
 
-/**
- * @brief  距离 (mm) → 往返飞行时间 (ps)
- *         t = 2 × d / c
- * @param  distance_mm: 传感器示值距离 (mm)
- * @retval 往返飞行时间 (ps)
- */
 static uint32_t dist_to_time_ps(uint16_t distance_mm)
 {
-    /* t = 2 * d / c, c = 0.299792458 mm/ps */
     double t_ps = (2.0 * (double)distance_mm) / C_MM_PS;
-    return (uint32_t)(t_ps + 0.5);  /* 四舍五入 */
+    return (uint32_t)(t_ps + 0.5);
 }
 
-/* ============================================================ */
-/*  辅助函数                                                     */
-/* ============================================================ */
-
 /**
- * @brief  读取传感器距离 (带平均), 同时计算往返时间
- * @param  dist: 传感器距离 (mm)
- * @param  time_ps: 往返飞行时间 (ps)
+ * @brief  浮点定点格式化 (避免 printf 浮点库, 省 ~9KB flash)
+ *         打印 value 带 decimals 位小数, 例: 1.5023
  */
-static uint8_t read_measurement(uint16_t *dist, uint32_t *time_ps)
+static void fmt_float(char *buf, double value, uint8_t decimals)
 {
-    uint8_t ret = VL53L0X_GetDistanceAvg(&tof_dev, avg_count, dist);
-    if (ret == VL53L0X_OK) {
-        *time_ps = dist_to_time_ps(*dist);
+    uint32_t scale = 1;
+    for (uint8_t i = 0; i < decimals; i++) scale *= 10;
+
+    int64_t scaled = (int64_t)(value * scale + (value >= 0 ? 0.5 : -0.5));
+    int32_t  ipart = (int32_t)(scaled / (int64_t)scale);
+    uint32_t fpart = (uint32_t)(scaled < 0 ? -scaled : scaled) % scale;
+
+    char *p = buf;
+    if (value < 0 && ipart == 0) *p++ = '-';
+    else if (ipart < 0)          *p++ = '-';
+
+    /* 整数部分 */
+    char itmp[12];
+    int  n = 0;
+    uint32_t u = (uint32_t)(ipart < 0 ? -ipart : ipart);
+    if (u == 0) itmp[n++] = '0';
+    while (u) { itmp[n++] = '0' + u % 10; u /= 10; }
+    while (n) *p++ = itmp[--n];
+
+    /* 小数部分 */
+    if (decimals) {
+        *p++ = '.';
+        char ftmp[8];
+        for (int i = decimals - 1; i >= 0; i--) {
+            ftmp[i] = '0' + fpart % 10;
+            fpart /= 10;
+        }
+        for (int i = 0; i < decimals; i++) *p++ = ftmp[i];
     }
-    return ret;
+    *p = '\0';
 }
 
+/* ============================================================ */
+/*  传感器测量 (最远有效目标 + 平均)                              */
+/* ============================================================ */
+
 /**
- * @brief  LED 控制
+ * @brief  读取一次测量 (avg_count 次平均)
+ * @param  dist: 选定目标的平均距离 (mm)
+ * @param  n_targets: 本次目标数 (信息)
+ * @retval 0 成功
  */
+/**
+ * @brief  读取一次测量: N 次采样 × 多目标 → 全体读数排序聚类 →
+ *         一致性筛选 + 最远簇 = 反射板 → 簇内截尾均值
+ *
+ *         跨样本对比选择目标 (比逐次选最远更可靠):
+ *         - 真实目标 (反射板/介质前表面) 每次采样都稳定出现
+ *           → 形成高出现率簇 (读数数 ≥ 采样数/2)
+ *         - 噪声毛刺/偶发错误目标 只在少数采样中出现 → 被剔除
+ *         - 反射板是光路终点 → 合格簇中最远的即透射回波
+ *         - 若无一簇合格 (目标晃动), 退回出现率最高的簇
+ *
+ *         簇内再做截尾均值 (去两端各25%) 压残余噪声。
+ * @param  dist: 滤波后的稳定距离 (mm)
+ * @param  spread: 选中簇的极差 (mm), 稳定性指标
+ * @param  sig_out: 选中簇的平均信号强度 (Mcps×10, 45=4.5Mcps)
+ * @retval 0 成功
+ */
+#define AVG_MAX_SAMPLES  50
+#define CLUSTER_GAP_MM   12     /* 读数间隔超过此值分簇 (mm) */
+#define READINGS_MAX     (AVG_MAX_SAMPLES * L4_MAX_TARGETS)
+
+static uint16_t readings[READINGS_MAX];
+static uint16_t reading_sigs[READINGS_MAX];
+
+/* 聚类诊断信息 (供串口/LCD) */
+static struct {
+    uint8_t n_samples;    /* 完成的采样次数 */
+    uint8_t n_clusters;   /* 发现的簇数 */
+    uint8_t sel_count;    /* 选中簇的读数个数 */
+} meas_diag;
+
+static uint8_t read_measurement(uint16_t *dist, int32_t *last_err,
+                                uint16_t *spread, uint16_t *sig_out)
+{
+    uint16_t n_readings = 0;
+    uint16_t n_samples = 0;
+    int32_t  err = L4_OK;
+
+    /* ---- 采样: 收集每次测量的全部有效目标 ---- */
+    for (uint8_t i = 0; i < avg_count && n_samples < AVG_MAX_SAMPLES; i++) {
+        uint16_t d;
+        int32_t r = L4_Poll(&d, 1000);
+        if (r != L4_OK) { err = r; continue; }
+        n_samples++;
+
+        L4_Target_t tg[L4_MAX_TARGETS];
+        int32_t n = L4_GetTargetsFull(tg);
+        for (int32_t j = 0; j < n && n_readings < READINGS_MAX; j++) {
+            if (tg[j].status == 0 && tg[j].dist_mm > 0 && tg[j].dist_mm < 8000) {
+                readings[n_readings]     = tg[j].dist_mm;
+                reading_sigs[n_readings] = tg[j].signal_mcps_x10;
+                n_readings++;
+            }
+        }
+    }
+    meas_diag.n_samples = (uint8_t)n_samples;
+
+    if (last_err) *last_err = err;
+    if (n_samples < 4 || n_readings == 0) return 1;
+
+    /* ---- 插入排序 (按距离, 信号同步移动) ---- */
+    for (uint16_t i = 1; i < n_readings; i++) {
+        uint16_t key = readings[i], keys = reading_sigs[i];
+        int32_t j = (int32_t)i - 1;
+        while (j >= 0 && readings[j] > key) {
+            readings[j + 1]     = readings[j];
+            reading_sigs[j + 1] = reading_sigs[j];
+            j--;
+        }
+        readings[j + 1]     = key;
+        reading_sigs[j + 1] = keys;
+    }
+
+    /* ---- 聚类 + 选簇 ----
+       合格: 出现率 ≥ 50% (簇内读数数 ≥ 采样数/2)
+       选最远合格簇; 无合格簇时退回最大簇 */
+    uint16_t majority = n_samples / 2;
+    if (majority < 1) majority = 1;
+
+    int32_t  sel_lo = -1, sel_hi = -1;   /* 最远合格簇 */
+    uint16_t best_cnt = 0;               /* 最大簇 (fallback) */
+    int32_t  best_lo = 0, best_hi = 0;
+    uint8_t  n_clusters = 0;
+
+    uint16_t cur_lo = 0;
+    for (uint16_t i = 1; i <= n_readings; i++) {
+        if (i == n_readings ||
+            (readings[i] - readings[i - 1]) > CLUSTER_GAP_MM) {
+            uint16_t cnt = i - cur_lo;
+            n_clusters++;
+            if (cnt >= majority) {           /* 合格 → 保留最后一个(最远) */
+                sel_lo = cur_lo;
+                sel_hi = i;
+            }
+            if (cnt > best_cnt) {
+                best_cnt = cnt;
+                best_lo = cur_lo;
+                best_hi = i;
+            }
+            cur_lo = i;
+        }
+    }
+    meas_diag.n_clusters = n_clusters;
+
+    if (sel_lo < 0) { sel_lo = best_lo; sel_hi = best_hi; }
+    meas_diag.sel_count = (uint8_t)(sel_hi - sel_lo);
+
+    /* ---- 簇内截尾均值 (去两端各 25%) ---- */
+    uint16_t cn = (uint16_t)(sel_hi - sel_lo);
+    uint16_t k = cn / 4;
+    uint32_t sum = 0;
+    for (uint16_t i = sel_lo + k; i < sel_hi - k; i++) sum += readings[i];
+    uint16_t used = cn - 2 * k;
+    *dist = used ? (uint16_t)(sum / used) : readings[sel_lo + cn / 2];
+
+    /* 簇内极差 (稳定性指标) */
+    if (spread) *spread = readings[sel_hi - 1] - readings[sel_lo];
+
+    /* 簇内平均信号强度 */
+    if (sig_out) {
+        uint32_t ssig = 0;
+        for (uint16_t i = sel_lo; i < sel_hi; i++) ssig += reading_sigs[i];
+        *sig_out = (uint16_t)(ssig / cn);
+    }
+
+    return 0;
+}
+
+/* ============================================================ */
+/*  LED                                                          */
+/* ============================================================ */
+
 static void led_on(void)  { GPIO_ResetBits(GPIOC, GPIO_Pin_13); }
 static void led_off(void) { GPIO_SetBits(GPIOC, GPIO_Pin_13);   }
 static void led_toggle(void)
 {
-    if (GPIO_ReadOutputDataBit(GPIOC, GPIO_Pin_13))
-        led_on();
-    else
-        led_off();
+    if (GPIO_ReadOutputDataBit(GPIOC, GPIO_Pin_13)) led_on();
+    else led_off();
 }
 
 static void led_init(void)
@@ -131,53 +262,111 @@ static void led_init(void)
 }
 
 /* ============================================================ */
-/*  LCD 显示函数                                                 */
-/* ============================================================ */
-
-/* ============================================================ */
-/*  LCD 显示函数                                                 */
-/*  静态布局只画一次, 数值区域就地覆盖更新 (无闪烁)              */
+/*  LCD 显示函数 (静态布局一次 + 数值局部刷新)                   */
 /* ============================================================ */
 
 static uint8_t meas_layout_drawn = 0;
 
-/** 绘制测量页静态布局 (标题/标签/单位) — 只在进入时调用一次 */
 static void lcd_meas_layout(void)
 {
     LCD_Clear(LCD_BLACK);
     LCD_Print(6, 0, "Light Speed", LCD_CYAN, LCD_BLACK);
     LCD_Print(0, 2, "Mode:", LCD_WHITE, LCD_BLACK);
-    LCD_Print(0, 4, "Distance:", LCD_WHITE, LCD_BLACK);
-    LCD_Print(16, 4, "mm", LCD_GRAY, LCD_BLACK);
-    LCD_Print(0, 6, "Round Trip:", LCD_WHITE, LCD_BLACK);
-    LCD_Print(20, 6, "ps", LCD_GRAY, LCD_BLACK);
-    LCD_Print(0, 8, "One Way:", LCD_WHITE, LCD_BLACK);
-    LCD_Print(20, 8, "ps", LCD_GRAY, LCD_BLACK);
-    LCD_Print(0, 18, "HELP for commands", LCD_DARKGRAY, LCD_BLACK);
+    /* 数值行用大字体 (12x24), 标签在左侧小字体 */
+    LCD_Print(0, 4,  "Dist", LCD_WHITE, LCD_BLACK);
+    LCD_Print(0, 7,  "Trip", LCD_WHITE, LCD_BLACK);
+    LCD_Print(0, 10, "1Way", LCD_WHITE, LCD_BLACK);
+    /* 单位 (大字体可显示的字符) */
+    LCD_DrawStringBig(19 * 12, 4 * 24,  "m", LCD_GRAY, LCD_BLACK);   /* mm 近似: m */
+    LCD_DrawStringBig(19 * 12, 7 * 24,  "p", LCD_GRAY, LCD_BLACK);   /* ps */
+    LCD_DrawStringBig(19 * 12, 10 * 24, "p", LCD_GRAY, LCD_BLACK);
+    /* 稳定性 + 光强诊断行 */
+    LCD_Print(0, 13, "IQR:", LCD_WHITE, LCD_BLACK);
+    LCD_Print(7, 13, "mm", LCD_GRAY, LCD_BLACK);
+    LCD_Print(11, 13, "Sig:", LCD_WHITE, LCD_BLACK);
+    LCD_Print(16, 13, "Mcps", LCD_GRAY, LCD_BLACK);
+    LCD_Print(0, 15, "Targets:", LCD_WHITE, LCD_BLACK);
+    LCD_Print(0, 17, "T0:", LCD_DARKGRAY, LCD_BLACK);
+    LCD_Print(8, 17, "T1:", LCD_DARKGRAY, LCD_BLACK);
+    LCD_Print(16, 17, "T2:", LCD_DARKGRAY, LCD_BLACK);
+    LCD_Print(0, 19, "HELP: cmd list", LCD_DARKGRAY, LCD_BLACK);
     meas_layout_drawn = 1;
 }
 
-static void lcd_show_meas(const char *mode, uint16_t dist, uint32_t time_ps)
+/**
+ * @brief  显示测量结果 + IQR + 光强 + 全部目标 (诊断)
+ * @param  spread_mm: IQR 类指标 (中间50%样本极差, mm), 0xFFFF=无效
+ * @param  sig_x10: 选中目标信号强度, Mcps×10 (45 = 4.5 Mcps), 0xFFFF=无效
+ */
+static void lcd_show_meas(const char *mode, uint16_t dist, uint32_t time_ps,
+                          uint16_t spread_mm, uint16_t sig_x10)
 {
     if (!meas_layout_drawn) lcd_meas_layout();
 
-    /* 只覆盖数值区域: 每次先清数值区背景再写新值 */
-    LCD_FillRect(6 * 8, 2 * 16, 10 * 8, 16, LCD_BLACK);      /* Mode 值 */
+    LCD_FillRect(6 * 8, 2 * 16, 10 * 8, 16, LCD_BLACK);
     LCD_Print(6, 2, mode, LCD_YELLOW, LCD_BLACK);
 
-    LCD_FillRect(10 * 8, 4 * 16, 6 * 8, 16, LCD_BLACK);      /* Distance 值 */
-    LCD_PrintInt(10, 4, dist, LCD_GREEN, LCD_BLACK);
+    /* 数值: 大字体, 从 x=48px 起 (标签 6 小字符宽后) */
+    LCD_FillRect(48, 4 * 24, 17 * 12, 24, LCD_BLACK);
+    LCD_DrawIntBig(48, 4 * 24, dist, LCD_GREEN, LCD_BLACK);
 
-    LCD_FillRect(12 * 8, 6 * 16, 8 * 8, 16, LCD_BLACK);      /* RoundTrip 值 */
-    LCD_PrintInt(12, 6, time_ps, LCD_GREEN, LCD_BLACK);
+    LCD_FillRect(48, 7 * 24, 17 * 12, 24, LCD_BLACK);
+    LCD_DrawIntBig(48, 7 * 24, time_ps, LCD_GREEN, LCD_BLACK);
 
-    LCD_FillRect(10 * 8, 8 * 16, 10 * 8, 16, LCD_BLACK);     /* OneWay 值 */
-    LCD_PrintInt(10, 8, time_ps / 2, LCD_GREEN, LCD_BLACK);
+    LCD_FillRect(48, 10 * 24, 17 * 12, 24, LCD_BLACK);
+    LCD_DrawIntBig(48, 10 * 24, time_ps / 2, LCD_GREEN, LCD_BLACK);
+
+    /* IQR 行: 稳定 (≤3mm 绿) / 波动 (≤10mm 黄) / 不稳 (>10mm 红) */
+    LCD_FillRect(4 * 8, 13 * 16, 3 * 8, 16, LCD_BLACK);
+    if (spread_mm != 0xFFFF) {
+        uint16_t iqr_color = (spread_mm <= 3) ? LCD_GREEN :
+                             (spread_mm <= 10) ? LCD_YELLOW : LCD_RED;
+        LCD_PrintInt(4, 13, spread_mm, iqr_color, LCD_BLACK);
+    } else {
+        LCD_Print(4, 13, "--", LCD_DARKGRAY, LCD_BLACK);
+    }
+
+    /* 光强行: TB=200ms 四级信号等级 (Mcps×10 定点)
+       4.0~12.0 Mcps 绿(完美: σ≈0.1-0.4mm) / 1.2~4.0 黄(可信: 远端或衰减介质)
+       ≥15.0 红+SAT(饱和: 太近/膜太大) / <1.2 橙(弱: 打偏/衰减)
+       显示保留 1 位小数 (0.1 Mcps 分辨率, FixPoint1616 天然精度) */
+    LCD_FillRect(15 * 8, 13 * 16, 6 * 8, 16, LCD_BLACK);
+    if (sig_x10 != 0xFFFF) {
+        uint16_t sig_color;
+        if (sig_x10 >= 150)      sig_color = LCD_RED;     /* saturation ≥15.0 */
+        else if (sig_x10 >= 40)  sig_color = LCD_GREEN;   /* excellent ≥4.0   */
+        else if (sig_x10 >= 12)  sig_color = LCD_YELLOW;  /* good ≥1.2        */
+        else                     sig_color = LCD_ORANGE;  /* poor <1.2        */
+        LCD_PrintFloat(15, 13, sig_x10 / 10.0, 1, sig_color, LCD_BLACK);
+        /* 饱和警示: 值后加 SAT 标记 */
+        if (sig_x10 >= 150) {
+            LCD_Print(21, 13, "SAT", LCD_RED, LCD_BLACK);
+        } else {
+            LCD_FillRect(21 * 8, 13 * 16, 3 * 8, 16, LCD_BLACK);
+        }
+    } else {
+        LCD_Print(15, 13, "--", LCD_DARKGRAY, LCD_BLACK);
+    }
+
+    /* 目标数 + 各目标距离 (小字体诊断行) */
+    LCD_FillRect(9 * 8, 15 * 16, 6 * 8, 16, LCD_BLACK);
+    LCD_PrintInt(9, 15, L4_TargetCount(), LCD_CYAN, LCD_BLACK);
+    LCD_Print(13, 15, "(max=sel)", LCD_DARKGRAY, LCD_BLACK);
+
+    L4_Target_t tg[L4_MAX_TARGETS];
+    int32_t  n = L4_GetTargetsFull(tg);
+    LCD_FillRect(0, 17 * 16, 24 * 8, 16, LCD_BLACK);
+    LCD_Print(0, 17, "T0:", LCD_DARKGRAY, LCD_BLACK);
+    LCD_Print(8, 17, "T1:", LCD_DARKGRAY, LCD_BLACK);
+    LCD_Print(16, 17, "T2:", LCD_DARKGRAY, LCD_BLACK);
+    if (n > 0) LCD_PrintInt(3, 17, tg[0].dist_mm, tg[0].status ? LCD_ORANGE : LCD_DARKGRAY, LCD_BLACK);
+    if (n > 1) LCD_PrintInt(11, 17, tg[1].dist_mm, tg[1].status ? LCD_ORANGE : LCD_DARKGRAY, LCD_BLACK);
+    if (n > 2) LCD_PrintInt(19, 17, tg[2].dist_mm, tg[2].status ? LCD_ORANGE : LCD_DARKGRAY, LCD_BLACK);
 }
 
 static void lcd_show_air_result(double c_measured, double error_pct, uint8_t npts)
 {
-    meas_layout_drawn = 0;   /* 结果页是一次性页面, 下次测量需重绘布局 */
+    meas_layout_drawn = 0;
     LCD_Clear(LCD_BLACK);
     LCD_Print(7, 0, "Air Result", LCD_CYAN, LCD_BLACK);
     LCD_Print(0, 3, "Data Points:", LCD_WHITE, LCD_BLACK);
@@ -194,7 +383,7 @@ static void lcd_show_air_result(double c_measured, double error_pct, uint8_t npt
 
 static void lcd_show_medium(double n, double c_medium)
 {
-    meas_layout_drawn = 0;   /* 结果页是一次性页面, 下次测量需重绘布局 */
+    meas_layout_drawn = 0;
     LCD_Clear(LCD_BLACK);
     LCD_Print(6, 0, "Medium Result", LCD_CYAN, LCD_BLACK);
     LCD_Print(0, 4, "Refractive Index:", LCD_WHITE, LCD_BLACK);
@@ -213,42 +402,18 @@ static void lcd_show_medium(double n, double c_medium)
 static void cmd_help(void)
 {
     UART_Printf("\r\n");
-    UART_Printf("=== 光速测量实验 ===\r\n");
-    UART_Printf("输出: 往返飞行时间 (ps)\r\n");
-    UART_Printf("命令:\r\n");
-    UART_Printf("  HELP            - 显示帮助\r\n");
-    UART_Printf("  INFO            - 传感器信息\r\n");
-    UART_Printf("  CONT            - 连续测量 (输出往返时间)\r\n");
-    UART_Printf("  STOP            - 停止连续模式\r\n");
-    UART_Printf("  AIR             - 空气光速测量模式\r\n");
-    UART_Printf("    MEAS <mm>     -   采集数据点 (已知距离)\r\n");
-    UART_Printf("    CALC          -   线性回归计算光速\r\n");
-    UART_Printf("    CLEAR         -   清空数据\r\n");
-    UART_Printf("  MEDIUM          - 介质折射率测量模式\r\n");
-    UART_Printf("    REF           -   采集空气参考 (往返时间)\r\n");
-    UART_Printf("    MAT <mm>      -   测量介质并计算折射率\r\n");
-    UART_Printf("  AVG <n>         - 设置平均次数 (当前: %d)\r\n", avg_count);
-    UART_Printf("\r\n");
-}
-
-static void cmd_info(void)
-{
-    uint8_t model_id = 0, rev_id = 0;
-
-    I2C_ReadReg(tof_dev.i2cAddr, VL53L0X_REG_IDENTIFICATION_MODEL_ID, &model_id);
-    I2C_ReadReg(tof_dev.i2cAddr, VL53L0X_REG_IDENTIFICATION_REVISION_ID, &rev_id);
-
-    UART_Printf("\r\n=== 传感器信息 ===\r\n");
-    UART_Printf("型号: VL53L0X\r\n");
-    UART_Printf("Model ID: 0x%02X\r\n", model_id);
-    UART_Printf("Revision ID: 0x%02X\r\n", rev_id);
-    UART_Printf("I2C 地址: 0x%02X (7-bit)\r\n", tof_dev.i2cAddr);
-    UART_Printf("SPAD 数量: %d\r\n", tof_dev.spadCount);
-    UART_Printf("SPAD 类型: %s\r\n", tof_dev.spadIsAperture ? "Aperture" : "Non-aperture");
-    UART_Printf("初始化: %s\r\n", tof_dev.initialized ? "成功" : "未初始化");
-    UART_Printf("平均次数: %d\r\n", avg_count);
-    UART_Printf("数据点数: %d / %d\r\n", air_count, MAX_DATA_POINTS);
-    UART_Printf("真空光速 c0 = %.0f m/s = %.6f mm/ps\r\n", C_VACUUM, C_MM_PS);
+    UART_Printf("=== Light Speed Experiment (VL53L4CX) ===\r\n");
+    UART_Printf("Output: round-trip time (ps), farthest valid target\r\n");
+    UART_Printf("Commands:\r\n");
+    UART_Printf("  HELP / INFO / CONT / STOP\r\n");
+    UART_Printf("  MEAS <mm>   - air data point at known distance\r\n");
+    UART_Printf("  CALC        - linear regression -> speed of light\r\n");
+    UART_Printf("  CLEAR       - clear air data\r\n");
+    UART_Printf("  REF         - air reference (no medium)\r\n");
+    UART_Printf("  MAT <mm>    - medium thickness mm -> refractive index\r\n");
+    UART_Printf("  AVG <n>     - oversample count (now %d)\r\n", avg_count);
+    UART_Printf("Filter: sort, drop 25%% high+low, mean of middle 50%%\r\n");
+    UART_Printf("TB=200ms: 32 samples takes ~7s per reading\r\n");
     UART_Printf("\r\n");
 }
 
@@ -259,61 +424,63 @@ static void cmd_air_meas(uint16_t known_mm)
     uint16_t sensor_mm;
     uint32_t time_ps;
     uint8_t  ret;
+    uint16_t spread = 0xFFFF;
+    uint16_t sig = 0xFFFF;
+    int32_t  e;
 
     if (air_count >= MAX_DATA_POINTS) {
-        UART_Printf("ERROR,数据已满,请先 CLEAR\r\n");
+        UART_Printf("ERROR,buffer full, CLEAR first\r\n");
         return;
     }
 
-    UART_Printf("MEASURING...\r\n");
+    UART_Printf("MEASURING (%d samples)...\r\n", avg_count);
     led_on();
-    ret = read_measurement(&sensor_mm, &time_ps);
+    ret = read_measurement(&sensor_mm, &e, &spread, &sig);
     led_off();
 
-    if (ret != VL53L0X_OK) {
-        UART_Printf("ERROR,测量失败,%d\r\n", ret);
+    if (ret != 0) {
+        UART_Printf("  poll err=%d\r\n", (int)e);
+        UART_Printf("ERROR,measure failed\r\n");
         return;
     }
+    UART_Printf("  clusters=%d sel=%d/%d IQR=%dmm sig=%d.%dMcps\r\n",
+                (int)meas_diag.n_clusters, (int)meas_diag.sel_count,
+                (int)meas_diag.n_samples, (int)spread,
+                (int)(sig / 10), (int)(sig % 10));
 
+    time_ps = dist_to_time_ps(sensor_mm);
     air_known[air_count] = known_mm;
     air_time[air_count]  = time_ps;
     air_count++;
 
-    /* 输出: 已知距离, 传感器距离, 往返时间, 单程时间 */
+    L4_Target_t tg[L4_MAX_TARGETS];
+    int32_t n = L4_GetTargetsFull(tg);
+
     UART_Printf("DATA,%d,%d,%lu,%lu\r\n",
                 known_mm, sensor_mm, time_ps, time_ps / 2);
-    UART_Printf("  距离: %d mm (传感器: %d mm)\r\n", known_mm, sensor_mm);
-    UART_Printf("  往返时间: %lu ps, 单程时间: %lu ps\r\n",
-                time_ps, time_ps / 2);
+    UART_Printf("  targets=%d:", (int)n);
+    for (int32_t i = 0; i < n; i++)
+        UART_Printf(" [%d]=%dmm(st%d,sig%d.%d)",
+                    (int)i, (int)tg[i].dist_mm,
+                    (int)tg[i].status,
+                    (int)(tg[i].signal_mcps_x10 / 10),
+                    (int)(tg[i].signal_mcps_x10 % 10));
+    UART_Printf("\r\n");
 
-    /* LCD 显示 */
-    lcd_show_meas("Air Meas", known_mm, time_ps);
-    LCD_Print(0, 8, "Pts:", LCD_WHITE, LCD_BLACK);
-    LCD_PrintInt(5, 8, air_count, LCD_CYAN, LCD_BLACK);
+    lcd_show_meas("Air Meas", known_mm, time_ps, spread, sig);
 }
 
-/**
- * @brief  线性回归: t = slope × d + intercept
- *         t = (2/c) × d → slope = 2/c → c = 2/slope
- *         slope 单位: ps/mm, c 单位: mm/ps
- */
 static void cmd_air_calc(void)
 {
     if (air_count < 2) {
-        UART_Printf("ERROR,至少需要 2 个数据点 (当前: %d)\r\n", air_count);
+        UART_Printf("ERROR,need >= 2 points (now %d)\r\n", air_count);
         return;
     }
 
-    /* 最小二乘法: y = t (ps), x = d (mm) */
     double sum_x = 0, sum_y = 0, sum_xy = 0, sum_x2 = 0;
-    double mean_x, mean_y;
-    double slope, intercept;
-    double c_measured;       /* m/s */
-    double error_percent;
-
     for (uint8_t i = 0; i < air_count; i++) {
-        double x = air_known[i];     /* 距离 (mm) */
-        double y = air_time[i];      /* 往返时间 (ps) */
+        double x = air_known[i];
+        double y = air_time[i];
         sum_x  += x;
         sum_y  += y;
         sum_xy += x * y;
@@ -321,44 +488,44 @@ static void cmd_air_calc(void)
     }
 
     double n = (double)air_count;
-    mean_x = sum_x / n;
-    mean_y = sum_y / n;
+    double mean_x = sum_x / n;
+    double mean_y = sum_y / n;
+    double slope     = (sum_xy - n * mean_x * mean_y) / (sum_x2 - n * mean_x * mean_x);
+    double intercept = mean_y - slope * mean_x;
 
-    slope     = (sum_xy - n * mean_x * mean_y) / (sum_x2 - n * mean_x * mean_x);
-    intercept = mean_y - slope * mean_x;
-
-    /* c = 2 / slope (mm/ps), 转 m/s: × 1e9 */
-    if (slope > 0.000001) {
-        double c_mm_ps = 2.0 / slope;          /* mm/ps */
-        c_measured = c_mm_ps * 1e9;             /* m/s */
-    } else {
-        UART_Printf("ERROR,斜率异常: %.6f\r\n", slope);
+    /* slope = 2/c in ps/mm, physically ~6.67 (c=3e8 m/s).
+       Reject pathological fits (points at same distance etc.):
+       slope < 1.0 → c > 2e9 m/s (unphysical); slope > 20 → c < 1e8 */
+    if (slope < 1.0 || slope > 20.0) {
+        char b[16]; fmt_float(b, slope, 6);
+        UART_Printf("ERROR,bad slope: %s (expect ~6.67)\r\n", b);
         return;
     }
 
-    error_percent = (c_measured - C_VACUUM) / C_VACUUM * 100.0;
+    double c_measured = 2.0 / slope * 1e9;   /* m/s */
+    double error_percent = (c_measured - C_VACUUM) / C_VACUUM * 100.0;
 
-    UART_Printf("\r\n=== 空气中光速测量结果 ===\r\n");
-    UART_Printf("数据点数: %d\r\n", air_count);
-    UART_Printf("回归: t = %.6f × d + %.4f\r\n", slope, intercept);
-    UART_Printf("  (斜率单位: ps/mm, 即 2/c)\r\n");
-    UART_Printf("测量光速 c = %.4f m/s\r\n", c_measured);
-    UART_Printf("真空光速 c0 = %.4f m/s\r\n", C_VACUUM);
-    UART_Printf("相对误差: %.4f %%\r\n", error_percent);
-    UART_Printf("\r\n");
+    char b_slope[20], b_inter[20], b_c[20], b_err[20];
+    fmt_float(b_slope, slope, 6);
+    fmt_float(b_inter, intercept, 4);
+    fmt_float(b_c, c_measured, 4);
+    fmt_float(b_err, error_percent, 4);
 
-    /* CSV 格式输出 (供 PC 分析) */
-    UART_Printf("RESULT_AIR,%.6f,%.4f,%.4f,%.4f\r\n",
-                slope, intercept, c_measured, error_percent);
+    UART_Printf("\r\n=== Air Speed of Light ===\r\n");
+    UART_Printf("points: %d\r\n", air_count);
+    UART_Printf("fit: t = %s d + %s\r\n", b_slope, b_inter);
+    UART_Printf("c = %s m/s\r\n", b_c);
+    UART_Printf("c0 = 299792458.0000 m/s\r\n");
+    UART_Printf("error = %s %%\r\n", b_err);
+    UART_Printf("RESULT_AIR,%s,%s,%s,%s\r\n", b_slope, b_inter, b_c, b_err);
 
-    /* LCD 显示结果 */
     lcd_show_air_result(c_measured, error_percent, air_count);
 }
 
 static void cmd_air_clear(void)
 {
     air_count = 0;
-    UART_Printf("OK,数据已清空\r\n");
+    UART_Printf("OK,cleared\r\n");
 }
 
 /* ---- 介质折射率测量 ---- */
@@ -368,25 +535,31 @@ static void cmd_medium_ref(void)
     uint16_t dist;
     uint32_t time_ps;
     uint8_t  ret;
+    uint16_t spread = 0xFFFF;
+    uint16_t sig = 0xFFFF;
+    int32_t  e;
 
-    UART_Printf("MEASURING_REF...\r\n");
+    UART_Printf("MEASURING_REF (%d samples)...\r\n", avg_count);
     led_on();
-    ret = read_measurement(&dist, &time_ps);
+    ret = read_measurement(&dist, &e, &spread, &sig);
     led_off();
 
-    if (ret != VL53L0X_OK) {
-        UART_Printf("ERROR,参考测量失败,%d\r\n", ret);
+    if (ret != 0) {
+        UART_Printf("  poll err=%d\r\n", (int)e);
+        UART_Printf("ERROR,ref measure failed\r\n");
         return;
     }
+    UART_Printf("  clusters=%d sel=%d/%d IQR=%dmm sig=%d.%dMcps\r\n",
+                (int)meas_diag.n_clusters, (int)meas_diag.sel_count,
+                (int)meas_diag.n_samples, (int)spread,
+                (int)(sig / 10), (int)(sig % 10));
 
+    time_ps = dist_to_time_ps(dist);
     medium_ref_time = time_ps;
     medium_ref_valid = 1;
 
     UART_Printf("REF,%d,%lu,%lu\r\n", dist, time_ps, time_ps / 2);
-    UART_Printf("  空气参考: 距离 %d mm, 往返时间 %lu ps\r\n", dist, time_ps);
-
-    /* LCD 显示参考值 */
-    lcd_show_meas("Air Ref", dist, time_ps);
+    lcd_show_meas("Air Ref", dist, time_ps, spread, sig);
 }
 
 static void cmd_medium_mat(uint16_t thickness_mm)
@@ -394,43 +567,65 @@ static void cmd_medium_mat(uint16_t thickness_mm)
     uint16_t dist;
     uint32_t time_ps;
     uint8_t  ret;
+    uint16_t spread = 0xFFFF;
+    uint16_t sig = 0xFFFF;
+    int32_t  e;
 
     if (!medium_ref_valid) {
-        UART_Printf("ERROR,请先采集空气参考值 (REF)\r\n");
+        UART_Printf("ERROR,run REF first\r\n");
         return;
     }
 
-    UART_Printf("MEASURING_MAT...\r\n");
+    UART_Printf("MEASURING_MAT (%d samples)...\r\n", avg_count);
     led_on();
-    ret = read_measurement(&dist, &time_ps);
+    ret = read_measurement(&dist, &e, &spread, &sig);
     led_off();
 
-    if (ret != VL53L0X_OK) {
-        UART_Printf("ERROR,介质测量失败,%d\r\n", ret);
+    if (ret != 0) {
+        UART_Printf("  poll err=%d\r\n", (int)e);
+        UART_Printf("ERROR,medium measure failed\r\n");
+        return;
+    }
+    UART_Printf("  clusters=%d sel=%d/%d IQR=%dmm sig=%d.%dMcps\r\n",
+                (int)meas_diag.n_clusters, (int)meas_diag.sel_count,
+                (int)meas_diag.n_samples, (int)spread,
+                (int)(sig / 10), (int)(sig % 10));
+
+    time_ps = dist_to_time_ps(dist);
+    /* 参考距离从参考时间反算 (mm) */
+    int32_t d_ref_mm = (int32_t)(medium_ref_time * C_MM_PS / 2.0 + 0.5);
+    int32_t delta_d = (int32_t)dist - d_ref_mm;
+
+    /* 物理合理性检查: 0 < Δd < 0.7L (n_max≈1.7 玻璃类) */
+    if (delta_d <= 0) {
+        UART_Printf("ERROR,delta=%d <= 0, check target/medium\r\n", (int)delta_d);
+        return;
+    }
+    if ((uint32_t)delta_d > (uint32_t)(thickness_mm * 7 / 10)) {
+        UART_Printf("ERROR,delta=%d too large (>0.7L=%d)\r\n",
+                    (int)delta_d, (int)(thickness_mm * 7 / 10));
         return;
     }
 
-    /* 折射率 = t_medium / t_ref (往返时间之比) */
-    if (medium_ref_time == 0) {
-        UART_Printf("ERROR,参考时间为0,请重新 REF\r\n");
-        return;
+    double n = 1.0 + (double)delta_d / (double)thickness_mm;
+    double c_medium = C_VACUUM / n;
+
+    UART_Printf("\r\n=== Medium Result ===\r\n");
+    UART_Printf("thickness: %d mm\r\n", thickness_mm);
+    UART_Printf("d_ref: %d mm, d_med: %d mm, delta: %d mm\r\n",
+                (int)d_ref_mm, (int)dist, (int)delta_d);
+    UART_Printf("t_ref: %lu ps, t_med: %lu ps\r\n",
+                medium_ref_time, time_ps);
+    {
+        char b_n[16], b_v[16];
+        fmt_float(b_n, n, 4);
+        fmt_float(b_v, c_medium, 4);
+        UART_Printf("n = 1 + delta/L = %s\r\n", b_n);
+        UART_Printf("v = c0/n = %s m/s\r\n", b_v);
+        UART_Printf("RESULT_MED,%d,%lu,%lu,%s,%s\r\n",
+                    thickness_mm, medium_ref_time, time_ps, b_n, b_v);
     }
-    double n = (double)time_ps / (double)medium_ref_time;
-    double c_medium = C_VACUUM / n;   /* m/s */
 
-    UART_Printf("\r\n=== 介质折射率测量结果 ===\r\n");
-    UART_Printf("介质厚度: %d mm\r\n", thickness_mm);
-    UART_Printf("空气参考: 往返时间 %lu ps\r\n", medium_ref_time);
-    UART_Printf("介质测量: 往返时间 %lu ps\r\n", time_ps);
-    UART_Printf("折射率 n = t_medium / t_air = %.4f\r\n", n);
-    UART_Printf("介质中光速 v = c0 / n = %.4f m/s\r\n", c_medium);
-    UART_Printf("\r\n");
-
-    /* CSV 格式输出 */
-    UART_Printf("RESULT_MED,%d,%lu,%lu,%.4f,%.4f\r\n",
-                thickness_mm, medium_ref_time, time_ps, n, c_medium);
-
-    /* LCD 显示介质结果 */
     lcd_show_medium(n, c_medium);
 }
 
@@ -440,7 +635,6 @@ static void cmd_continuous(void)
 {
     continuous_mode = 1;
     UART_Printf("CONT_MODE_ON\r\n");
-    UART_Printf("  连续输出: 距离(mm), 往返时间(ps), 单程时间(ps)\r\n");
 }
 
 static void cmd_stop(void)
@@ -456,7 +650,6 @@ static void process_command(char *cmd)
     char *token;
     char *arg;
 
-    /* 转大写 */
     for (uint16_t i = 0; cmd[i]; i++) {
         if (cmd[i] >= 'a' && cmd[i] <= 'z')
             cmd[i] -= 32;
@@ -468,9 +661,6 @@ static void process_command(char *cmd)
     if (strcmp(token, "HELP") == 0) {
         cmd_help();
     }
-    else if (strcmp(token, "INFO") == 0) {
-        cmd_info();
-    }
     else if (strcmp(token, "CONT") == 0) {
         cmd_continuous();
     }
@@ -481,25 +671,19 @@ static void process_command(char *cmd)
         arg = strtok(NULL, " ,\r\n");
         if (arg) {
             int n = atoi(arg);
-            if (n >= 1 && n <= 100) {
+            if (n >= 3 && n <= 50) {
                 avg_count = (uint8_t)n;
-                UART_Printf("OK,平均次数设为 %d\r\n", avg_count);
+                UART_Printf("OK,avg=%d (median+trimmed mean over %d samples)\r\n",
+                             avg_count, avg_count);
             } else {
-                UART_Printf("ERROR,范围: 1-100\r\n");
+                UART_Printf("ERROR,range 3-50 (3 = minimum for median)\r\n");
             }
         }
     }
-    else if (strcmp(token, "AIR") == 0) {
-        UART_Printf("AIR_MODE\r\n");
-        UART_Printf("  使用 MEAS <mm> 采集数据, CALC 计算光速\r\n");
-    }
     else if (strcmp(token, "MEAS") == 0) {
         arg = strtok(NULL, " ,\r\n");
-        if (arg) {
-            cmd_air_meas((uint16_t)atoi(arg));
-        } else {
-            UART_Printf("ERROR,用法: MEAS <距离mm>\r\n");
-        }
+        if (arg) cmd_air_meas((uint16_t)atoi(arg));
+        else UART_Printf("ERROR,usage: MEAS <mm>\r\n");
     }
     else if (strcmp(token, "CALC") == 0) {
         cmd_air_calc();
@@ -507,23 +691,16 @@ static void process_command(char *cmd)
     else if (strcmp(token, "CLEAR") == 0) {
         cmd_air_clear();
     }
-    else if (strcmp(token, "MEDIUM") == 0) {
-        UART_Printf("MEDIUM_MODE\r\n");
-        UART_Printf("  使用 REF 采集参考, MAT <厚度mm> 测量介质\r\n");
-    }
     else if (strcmp(token, "REF") == 0) {
         cmd_medium_ref();
     }
     else if (strcmp(token, "MAT") == 0) {
         arg = strtok(NULL, " ,\r\n");
-        if (arg) {
-            cmd_medium_mat((uint16_t)atoi(arg));
-        } else {
-            UART_Printf("ERROR,用法: MAT <厚度mm>\r\n");
-        }
+        if (arg) cmd_medium_mat((uint16_t)atoi(arg));
+        else UART_Printf("ERROR,usage: MAT <mm>\r\n");
     }
     else {
-        UART_Printf("ERROR,未知命令: %s (发送 HELP 查看帮助)\r\n", token);
+        UART_Printf("ERROR,unknown: %s (HELP)\r\n", token);
     }
 }
 
@@ -541,49 +718,39 @@ int main(void)
     UART_Init(115200);
     I2C_Init();
     LCD_Init();
-    VL53L0X_InitGPIO();
 
     /* LCD 欢迎界面 */
     LCD_Clear(LCD_BLACK);
     LCD_Print(6, 1, "Light Speed", LCD_CYAN, LCD_BLACK);
-    LCD_Print(11, 2, "v1.0", LCD_GRAY, LCD_BLACK);
-    LCD_Print(3, 5, "STM32F103+VL53L0X", LCD_YELLOW, LCD_BLACK);
+    LCD_Print(8, 2, "VL53L4CX v1.0", LCD_GRAY, LCD_BLACK);
+    LCD_Print(3, 5, "STM32F103+ToF", LCD_YELLOW, LCD_BLACK);
     LCD_Print(9, 8, "Init...", LCD_WHITE, LCD_BLACK);
 
-    /* 启动提示 */
     led_on();
-    UART_Printf("\r\n");
-    UART_Printf("================================\r\n");
-    UART_Printf("  光速测量实验 v1.0\r\n");
-    UART_Printf("  输出: 往返飞行时间 (ps)\r\n");
-    UART_Printf("  STM32F103C8T6 + VL53L0X\r\n");
-    UART_Printf("================================\r\n");
+    UART_Printf("\r\n=== Light Speed v1.0 (VL53L4CX) ===\r\n");
 
-    /* ---- 初始化 VL53L0X ---- */
-    UART_Printf("初始化 VL53L0X...\r\n");
-    memset(&tof_dev, 0, sizeof(tof_dev));
-    tof_dev.i2cAddr = VL53L0X_DEFAULT_ADDR;
-
-    uint8_t ret = VL53L0X_Init(&tof_dev);
-    if (ret != VL53L0X_OK) {
-        UART_Printf("ERROR,VL53L0X init failed: %d\r\n", ret);
-        /* LCD 显示错误码，不清屏（保留调试步骤） */
-        LCD_Print(0, 15, "ERR code:", LCD_RED, LCD_BLACK);
-        LCD_PrintInt(10, 15, ret, LCD_RED, LCD_BLACK);
-        LCD_Print(0, 17, "1=I2C 2=Timeout", LCD_DARKGRAY, LCD_BLACK);
-        LCD_Print(0, 18, "4=Wrong ID", LCD_DARKGRAY, LCD_BLACK);
+    /* ---- 初始化 VL53L4CX (含 1.5s 启动等待) ---- */
+    LCD_Print(9, 10, "Step 1: boot", LCD_WHITE, LCD_BLACK);
+    int32_t ret = L4_Init();
+    if (ret != L4_OK) {
+        UART_Printf("ERROR,VL53L4CX init failed: %d\r\n", (int)ret);
+        LCD_Print(9, 10, "Step 1: FAIL ", LCD_RED, LCD_BLACK);
+        LCD_Print(0, 12, "Init failed! code:", LCD_RED, LCD_BLACK);
+        LCD_PrintInt(18, 12, ret, LCD_RED, LCD_BLACK);
+        LCD_Print(0, 14, "Check wiring:", LCD_WHITE, LCD_BLACK);
+        LCD_Print(0, 15, "VCC=3.3V GND", LCD_YELLOW, LCD_BLACK);
+        LCD_Print(0, 16, "SCL=PB6 SDA=PB7", LCD_YELLOW, LCD_BLACK);
         while (1) {
             led_toggle();
             Delay_ms(200);
         }
     }
 
-    UART_Printf("VL53L0X 初始化成功!\r\n");
-    UART_Printf("SPAD: %d, I2C: 0x%02X\r\n", tof_dev.spadCount, tof_dev.i2cAddr);
+    UART_Printf("VL53L4CX init OK!\r\n");
     led_off();
     Delay_ms(100);
 
-    /* LCD 显示就绪 (连续测量已自动开始) */
+    /* LCD 就绪 */
     LCD_Clear(LCD_BLACK);
     LCD_Print(9, 5, "Ready!", LCD_GREEN, LCD_BLACK);
     LCD_Print(0, 8, "Auto measuring...", LCD_CYAN, LCD_BLACK);
@@ -596,49 +763,43 @@ int main(void)
     /* ---- 主循环 ---- */
     uint32_t cont_timer = 0;
     while (1) {
-        /* 处理 UART 命令 */
         if (UART_HasLine()) {
             uint16_t len = UART_GetLine(cmd_buf, sizeof(cmd_buf));
-            if (len > 0) {
-                process_command(cmd_buf);
-            }
+            if (len > 0) process_command(cmd_buf);
         }
 
-        /* 连续测量模式: 输出 距离, 往返时间, 单程时间 */
+        /* 连续测量: 每周期完成 avg_count 次过采样 + 中位数滤波 */
         if (continuous_mode) {
-            if (cont_timer == 0 || (millis() - cont_timer) >= 500) {
+            if (cont_timer == 0 || (millis() - cont_timer) >= 1000) {
                 cont_timer = millis();
 
                 uint16_t dist;
                 uint32_t time_ps;
-                uint8_t  r = read_measurement(&dist, &time_ps);
-                if (r == VL53L0X_OK) {
-                    /* CONT,距离mm,往返时间ps,单程时间ps */
-                    UART_Printf("CONT,%d,%lu,%lu\r\n",
-                                dist, time_ps, time_ps / 2);
-                    /* LCD 实时显示 */
-                    lcd_show_meas("Cont", dist, time_ps);
-                    /* 状态行: 先清区域再写, 状态为0时显示 OK */
-                    LCD_FillRect(0, 10 * 16, 18 * 8, 16, LCD_BLACK);
-                    if (tof_dev.lastStatus != 0) {
-                        LCD_Print(0, 10, "St:", LCD_ORANGE, LCD_BLACK);
-                        LCD_PrintInt(4, 10, tof_dev.lastStatus, LCD_ORANGE, LCD_BLACK);
-                        if (tof_dev.lastStatus == 2)
-                            LCD_Print(8, 10, "sig weak", LCD_ORANGE, LCD_BLACK);
-                        if (tof_dev.lastStatus == 4)
-                            LCD_Print(8, 10, "phase err", LCD_ORANGE, LCD_BLACK);
-                    } else {
-                        LCD_Print(0, 10, "Status: OK", LCD_DARKGRAY, LCD_BLACK);
-                    }
+                int32_t  err = L4_OK;
+                uint16_t spread = 0xFFFF;
+                uint16_t sig = 0xFFFF;
+                uint8_t  r = read_measurement(&dist, &err, &spread, &sig);
+                if (r == 0) {
+                    time_ps = dist_to_time_ps(dist);
+                    /* 全目标诊断: 距离 + 状态 + 信号强度 (反射膜应明显强) */
+                    L4_Target_t tg[L4_MAX_TARGETS];
+                    int32_t  n = L4_GetTargetsFull(tg);
+                    UART_Printf("CONT,%d,%lu,%lu", dist, time_ps, time_ps / 2);
+                    UART_Printf(",tgts=%d", (int)n);
+                    for (int32_t i = 0; i < n; i++)
+                        UART_Printf(",t%d=%dmm/s%d/sig%d.%d",
+                                    (int)i, (int)tg[i].dist_mm,
+                                    (int)tg[i].status,
+                                    (int)(tg[i].signal_mcps_x10 / 10),
+                                    (int)(tg[i].signal_mcps_x10 % 10));
+                    UART_Printf(",spr=%d", (int)spread);
+                    UART_Printf(",sig=%d.%d", (int)(sig / 10), (int)(sig % 10));
+                    UART_Printf(",clu=%d/%d", (int)meas_diag.sel_count,
+                                (int)meas_diag.n_samples);
+                    UART_Printf("\r\n");
+                    lcd_show_meas("Cont", dist, time_ps, spread, sig);
                 } else {
-                    UART_Printf("CONT,ERR,%d\r\n", r);
-                    /* LCD 显示测量错误 */
-                    meas_layout_drawn = 0;   /* 下次成功时重绘测量布局 */
-                    LCD_Clear(LCD_BLACK);
-                    LCD_Print(6, 0, "Measure Fail", LCD_RED, LCD_BLACK);
-                    LCD_Print(0, 4, "Error code:", LCD_WHITE, LCD_BLACK);
-                    LCD_PrintInt(12, 4, r, LCD_RED, LCD_BLACK);
-                    LCD_Print(0, 6, "1=I2C 2=Timeout", LCD_DARKGRAY, LCD_BLACK);
+                    UART_Printf("CONT,ERR,%d\r\n", (int)err);
                 }
                 led_toggle();
             }

@@ -29,10 +29,15 @@
 #define LCD_ORANGE      0xFD20
 
 /* ---- 字体 ---- */
+/* 小字体: 标签/提示 (默认) */
 #define FONT_W          8       /* 字符宽度 (像素) */
 #define FONT_H          16      /* 字符高度 (像素) */
-#define LCD_COLS        (LCD_WIDTH  / FONT_W)   /* 16 列 */
-#define LCD_ROWS        (LCD_HEIGHT / FONT_H)   /* 10 行 */
+#define LCD_COLS        (LCD_WIDTH  / FONT_W)   /* 30 列 */
+#define LCD_ROWS        (LCD_HEIGHT / FONT_H)   /* 20 行 */
+
+/* 大字体: 数值显示 (12x24) */
+#define BIGFONT_W       12      /* 大字符宽度 (像素) */
+#define BIGFONT_H       24      /* 大字符高度 (像素) */
 
 /* ---- API ---- */
 void LCD_Init(void);
@@ -41,13 +46,18 @@ void LCD_Clear(uint16_t color);
 void LCD_DrawPixel(uint16_t x, uint16_t y, uint16_t color);
 void LCD_FillRect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t color);
 
-/* 文本绘制 (行,列 坐标) */
+/* 文本绘制 (像素坐标) */
 void LCD_DrawChar(uint16_t x, uint16_t y, char ch, uint16_t fg, uint16_t bg);
 void LCD_DrawString(uint16_t x, uint16_t y, const char *str, uint16_t fg, uint16_t bg);
 void LCD_DrawInt(uint16_t x, uint16_t y, int32_t num, uint16_t fg, uint16_t bg);
 void LCD_DrawFloat(uint16_t x, uint16_t y, double num, uint8_t decimals, uint16_t fg, uint16_t bg);
 
-/* 行列便捷函数 (col=0~15, row=0~9) */
+/* 大字体绘制 (像素坐标, 12x24) */
+void LCD_DrawCharBig(uint16_t x, uint16_t y, char ch, uint16_t fg, uint16_t bg);
+void LCD_DrawStringBig(uint16_t x, uint16_t y, const char *str, uint16_t fg, uint16_t bg);
+void LCD_DrawIntBig(uint16_t x, uint16_t y, int32_t num, uint16_t fg, uint16_t bg);
+
+/* 行列便捷函数 (小字体, col=0~29, row=0~19) */
 void LCD_Print(uint8_t col, uint8_t row, const char *str, uint16_t fg, uint16_t bg);
 void LCD_PrintInt(uint8_t col, uint8_t row, int32_t num, uint16_t fg, uint16_t bg);
 void LCD_PrintFloat(uint8_t col, uint8_t row, double num, uint8_t dec, uint16_t fg, uint16_t bg);
