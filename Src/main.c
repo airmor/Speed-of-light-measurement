@@ -158,7 +158,9 @@ static uint8_t read_measurement(uint16_t *dist, int32_t *last_err,
         L4_Target_t tg[L4_MAX_TARGETS];
         int32_t n = L4_GetTargetsFull(tg);
         for (int32_t j = 0; j < n && n_readings < READINGS_MAX; j++) {
-            if (tg[j].status == 0 && tg[j].dist_mm > 0 && tg[j].dist_mm < 8000) {
+            /* 过滤: 有效状态 + 距离 20~8000mm (真实测量不会 <20mm,
+               近处读数是盖玻片/镜头串扰的假目标) */
+            if (tg[j].status == 0 && tg[j].dist_mm >= 20 && tg[j].dist_mm < 8000) {
                 readings[n_readings]     = tg[j].dist_mm;
                 reading_sigs[n_readings] = tg[j].signal_mcps_x10;
                 n_readings++;
@@ -185,11 +187,18 @@ static uint8_t read_measurement(uint16_t *dist, int32_t *last_err,
 
     /* ---- 聚类 + 选簇 ----
        合格: 出现率 ≥ 50% (簇内读数数 ≥ 采样数/2)
-       选最远合格簇; 无合格簇时退回最大簇 */
+       候选: 全部合格簇 (按距离升序)
+       多次内反射淘汰: 介质内 3 次以上弹射的回波比透射主回波更远,
+         但强度只有主回波的 ~0.16% (0.04² 衰减)。规则:
+         最远合格簇的信号 < 次远合格簇信号的 1/8 → 判为多次反射, 丢弃,
+         改选次远簇。
+       选簇: 从最远的合格簇开始, 依次应用上述信号检验 */
     uint16_t majority = n_samples / 2;
     if (majority < 1) majority = 1;
 
-    int32_t  sel_lo = -1, sel_hi = -1;   /* 最远合格簇 */
+    /* 合格簇列表 (最多 4 个: 前表面/透射/3弹/5弹) */
+    struct { int32_t lo, hi; uint32_t sig_sum; } qual[4];
+    uint8_t n_qual = 0;
     uint16_t best_cnt = 0;               /* 最大簇 (fallback) */
     int32_t  best_lo = 0, best_hi = 0;
     uint8_t  n_clusters = 0;
@@ -200,9 +209,13 @@ static uint8_t read_measurement(uint16_t *dist, int32_t *last_err,
             (readings[i] - readings[i - 1]) > CLUSTER_GAP_MM) {
             uint16_t cnt = i - cur_lo;
             n_clusters++;
-            if (cnt >= majority) {           /* 合格 → 保留最后一个(最远) */
-                sel_lo = cur_lo;
-                sel_hi = i;
+            if (cnt >= majority && n_qual < 4) {   /* 合格簇, 按距离升序追加 */
+                qual[n_qual].lo = cur_lo;
+                qual[n_qual].hi = i;
+                qual[n_qual].sig_sum = 0;
+                for (uint16_t j = cur_lo; j < i; j++)
+                    qual[n_qual].sig_sum += reading_sigs[j];
+                n_qual++;
             }
             if (cnt > best_cnt) {
                 best_cnt = cnt;
@@ -213,6 +226,29 @@ static uint8_t read_measurement(uint16_t *dist, int32_t *last_err,
         }
     }
     meas_diag.n_clusters = n_clusters;
+
+    /* ---- 从最远合格簇回退选择 (多次内反射淘汰) ----
+       物理边界 (距离平方衰减 + 界面反射率):
+       - 前表面簇可能比透射簇强最多 ~75x (近介质50mm + 远反射板2m)
+       - 多次内反射簇 (3次弹) 固定衰减 ~600x vs 透射主回波
+       阈值 128x: 两个分布之间, 双侧留 >2x 余量
+       规则: 簇 i (更远) 的平均信号 < 簇 i-1 的 1/128 → 多次反射 */
+    int32_t sel_lo = -1, sel_hi = -1;
+    if (n_qual > 0) {
+        int8_t pick = n_qual - 1;               /* 从最远开始 */
+        while (pick > 0) {
+            uint32_t far_cnt  = qual[pick].hi - qual[pick].lo;
+            uint32_t near_cnt = qual[pick - 1].hi - qual[pick - 1].lo;
+            uint32_t far_sig  = qual[pick].sig_sum / far_cnt;
+            uint32_t near_sig = qual[pick - 1].sig_sum / near_cnt;
+            /* 信号弱 128 倍以上 → 多次内反射, 回退 */
+            if (near_sig > 0 && far_sig * 128 < near_sig) {
+                pick--;
+            } else break;
+        }
+        sel_lo = qual[pick].lo;
+        sel_hi = qual[pick].hi;
+    }
 
     if (sel_lo < 0) { sel_lo = best_lo; sel_hi = best_hi; }
     meas_diag.sel_count = (uint8_t)(sel_hi - sel_lo);
