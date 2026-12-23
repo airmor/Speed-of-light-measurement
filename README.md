@@ -1,150 +1,99 @@
-# 光速测量实验 — STM32F103C8T6 + VL53L4CX
+# 不同介质中光传播速度的测量
 
-本分支 `vl53l4cx_newUI` 包含单片机固件和浏览器实验终端，支持实时显示、空气标定和等时间移板测量。实验数据由开发板通过 Micro-USB 虚拟串口传输。ST-LINK 用于 SWD 烧录。
+浙江大学本科物理探究实验 · STM32F103C8T6 / VL53L4CX / Web Serial
 
-## 使用实验终端
+在光具座上固定探头，把一块透明样品紧贴发射口，记下反射板回波的往返时间。取走样品后，将反射板向外移动，直至时间示值回到原值。用刻度尺量出这段位移，就可以求出光脉冲在样品中的传播速度。
 
-1. 按下文接线并烧录 Release 固件。用支持数据传输的 Micro-USB 线接入电脑。开发板的 USB 数据端需接至 PA11 和 PA12。
-2. 在电脑端用支持 Web Serial 的 Chrome 或 Edge 打开 [tools/time-lab.html](tools/time-lab.html)。同目录保留 `time-model.js` 和 `time-ui.js`。连接对应的串口，检查帧计数与回波状态。
-3. 在空气中改变反射板位置，每处停稳后输入尺量板位（cm）并采点。用至少两个不同位置的时间示值拟合直线。若斜率 k 以 ps/cm 计，空气等效速度为 2×10¹⁰/k m/s。终端用 2×10⁹ d/c₀ 将测距值 d（mm）换算成往返时间（ps），测量尺度依赖已知的真空光速 c₀。
-4. 在介质实验页填入实测空气速度 vₐ（m/s）。样品紧贴发射口，填写长度 L 和板位 xₘ，点击“记录当前时间”。取走样品，向外移板，待 32 帧窗口更新、示值与记录时间匹配后填写 xₐ。三个长度均为 cm。终端计算相对群折射率 nᵣ = 1 + (xₐ − xₘ)/L 和介质速度 vₐ/nᵣ。每组单独记录。
-5. 关闭或刷新前导出 JSONL 原始帧。另存介质各组的材料、长度、两次板位和参考时间。手填表格保存在当前浏览器的本地存储中。
+例如，实验中一块长 10.00 cm 的聚苯乙烯（PS）样品对应 5.55 cm 的移板量。以实测空气速度 2.97693 × 10⁸ m/s 计算，得到样品中的传播速度约为 **1.9144 × 10⁸ m/s**。
 
-## 数据传输与筛选
+本仓库包含探头驱动、STM32 固件和[浏览器实验终端](tools/time-lab.html)。探头完成红外脉冲发射与光子到达时间统计，单片机把每帧的候选目标传给电脑。利用实验室常用的导轨、刻度尺和反射板即可搭建光路，测量时无需外接高速示波器或专用计时仪。
 
-网页通过 `RAW` 开启逐帧模式。固件发送 `FRAME,序号,毫秒计时,返回码,目标数[,距离mm/状态/信号/环境光...]`，信号与环境光以 0.1 Mcps 计。单帧预算为 200 ms，每帧最多包含 4 个目标。空气采点使用 `MARK` 划定边界，跳过第一帧后收集新帧。
+## 开始实验
 
-电脑筛除错误帧、无效目标和范围外的读数。距离排序后，间隔超过 12 mm 即另分一组。先按读数个数和信号强度筛选，再优先取较远的候选组。选定组两端各去掉四分之一（向下取整），对余下读数求平均。显示波动按该组截尾前的极差换算。调节时小幅移动反射板，核对所选回波是否随板移动。
+### 1. 连接装置
 
-## 硬件连接
+将探头固定在导轨的一端，使反射板沿光轴移动。调节板面朝向，先在空气中小幅移板，观察哪个回波跟随反射板移动。透明样品端面也可能产生回波，测量前后应跟踪同一板面。
 
-| VL53L4CX | STM32F103C8T6 | 说明 |
-|----------|---------------|------|
-| VIN | 3.3V | 电源 |
-| GND | GND | 地 |
-| SCL | PB6 | I2C 时钟（软件 I2C，~330kHz 快速模式）|
-| SDA | PB7 | I2C 数据 |
-| GPIO1 | PA1 | 中断输出（预留，当前用 I2C 轮询）|
-| XSHUT | PB0 | 关断控制（高=工作，上电自动复位传感器）|
+| 部件 | STM32F103C8T6 引脚 | 用途 |
+| --- | --- | --- |
+| VL53L4CX 模块 | SCL → PB6，SDA → PB7，XSHUT → PB0 | 软件 I²C 通信及探头复位，GPIO1 预留 PA1 |
+| ST7789 液晶屏（240 × 320） | SCL → PA5，SDA → PA7，RES → PA8，DC → PA3，CS → PA4，BLK → PB1 | 装置旁观察读数 |
+| ST-LINK | SWDIO → PA13，SWCLK → PA14，GND 共地 | 烧录与调试 |
+| 开发板 Micro-USB | D− → PA11，D+ → PA12 | USB CDC 虚拟串口，逐帧上传 |
 
-| SPI LCD (ST7789 2.8" 240×320) | STM32 | 说明 |
-|-------------------------------|-------|------|
-| GND | GND | 地 |
-| VCC | 3.3V | 电源 |
-| SCL | PA5 | SPI1 时钟 |
-| SDA | PA7 | SPI1 数据 (MOSI) |
-| RES | PA8 | 复位（低有效）|
-| DC | PA3 | 数据/命令 |
-| CS | PA4 | 片选（低有效）|
-| BLK | PB1 | 背光（高=开）|
+本装置使用 3.3 V 供电的探头模块和液晶屏，各模块共地。请核对所用模块的供电要求，并确认开发板的 Micro-USB 已接通数据线。
 
-| 其他 | STM32 | 说明 |
-|------|-------|------|
-| Micro-USB D− | PA11 | USB CDC 数据线（板上已连接） |
-| Micro-USB D+ | PA12 | USB CDC 数据线（板上已连接） |
-| LED | PC13 | 板载 LED（测量时翻转）|
+### 2. 编译与烧录
 
-> **无需外部上拉电阻**：I2C 驱动为推挽输出 + 方向切换架构（非开漏），SCL/SDA 直连即可。调试口 SWDIO=PA13 / SWCLK=PA14 保持空闲。
-
-## 项目结构
-
-```
-light/
-├── CMakeLists.txt            # CMake 主配置（ULD 告警放宽、include 路径）
-├── CMakePresets.json         # Debug / Release 预设
-├── stm32f103x8_flash.ld      # 链接脚本（栈检查 2KB）
-├── flash.bat                 # ST-Link 一键烧录脚本（自动找 Release/Debug）
-├── Src/
-│   ├── main.c                # 命令解析、逐帧采集及 LCD 显示
-│   ├── usb_cdc.c             # USB CDC 虚拟串口
-│   ├── i2c.c                 # 软件 I2C 快速模式（直接 CRL 寄存器方向切换）
-│   ├── uart.c                # USB CDC 文本协议的迷你 printf（无浮点，省 7KB flash）
-│   ├── lcd.c                 # ST7789 驱动 + 8×16 字库
-│   ├── delay.c               # SysTick 1ms + millis()（HCLK 72MHz 时基）
-│   ├── stm32f10x_it.c        # 中断向量
-│   ├── system_stm32f10x.c / startup_stm32f103xx.S / syscall.c / sysmem.c
-├── Inc/                      # delay.h i2c.h uart.h lcd.h stm32f10x_conf.h ...
-├── VL53L4CX_ULD/             # ST 官方超轻量驱动（22 个文件，C++）
-│   ├── vl53l4cx_api*.cpp     #   API 层（init/校准/预设模式）
-│   ├── vl53l4cx_core*.cpp    #   核心状态机 + 寄存器流
-│   ├── vl53l4cx_hist_*.cpp   #   直方图多目标分离算法
-│   ├── vl53l4cx_nvm.cpp      #   出厂校准数据读取
-│   ├── vl53l4cx_wait.cpp     #   超时轮询
-│   ├── vl53l4cx_platform_stm32.cpp  # ★ 移植的平台层（I2C/时基/XSHUT）
-│   ├── vl53l4cx_sensor.cpp/h # ★ C 封装（L4_Init/Poll/最远目标选择）
-│   └── vl53l4cx_class.h      #   修改过的类头（剥离 Arduino 依赖）
-├── Libraries/                # STM32 标准外设库 + CMSIS
-├── cmake/                    # files.cmake / flags.cmake / 工具链
-└── tools/                    # time-lab.html、time-model.js、time-ui.js 及旧版 Python 工具
-```
-
-## 编译与烧录
-
-将 CMake、Ninja 和 GNU Arm Embedded 工具链加入 PATH，在本目录执行
+准备 CMake 3.20 或更高版本、Ninja、GNU Arm Embedded 工具链，确保可从命令行运行。在仓库根目录执行
 
 ```sh
 cmake --preset Release
 cmake --build --preset Release
 ```
 
-生成 `build/Release/light.elf` 和 `light.hex`。ST-LINK 通过 SWDIO（PA13）、SWCLK（PA14）和 GND 连接供电正常的开发板。使用 STM32CubeProgrammer 写入 ELF 并校验，或在 Windows 运行 `flash.bat`。可将 STM32_Programmer_CLI.exe 加入 PATH，或用环境变量 STM32_PROGRAMMER_CLI 指定完整文件路径。
+编译得到 `build/Release/light.elf` 和 `build/Release/light.hex`。使用 ST-LINK 通过 SWD 连接目标板，用 STM32CubeProgrammer 写入其中一个文件并校验。也可在 Windows 下运行 [flash.bat](flash.bat)，脚本优先使用 Release 目录下的 ELF。可将 `STM32_Programmer_CLI.exe` 加入 PATH，或用环境变量 `STM32_PROGRAMMER_CLI` 指定其完整路径。
 
-## 旧版板端汇总协议
+### 3. 打开实验终端
 
-网页使用 RAW，以下命令用于独立串口调试。板端 REF/MAT 和网页的等时间移板法采用不同流程。
+下载完整仓库后，在桌面版 Chrome 或 Edge 中打开本地 `tools/time-lab.html`。同目录保留 `time-model.js` 和 `time-ui.js`。网页在本机运行，无需安装 Python 或启动服务器。
 
-| 命令 | 说明 |
-|------|------|
-| `HELP` | 帮助 |
-| `CONT` / `STOP` | 连续测量 开/关 |
-| `MEAS <mm>` | 空气光速：在已知距离处采集数据点 |
-| `CALC` | 线性回归 → 光速 + 误差 |
-| `CLEAR` | 清空空气数据 |
-| `REF` | 介质测量：采空气参考（无介质时执行）|
-| `MAT <mm>` | 介质测量：放入厚度 L 介质后执行 → 折射率 |
-| `AVG <n>` | 过采样次数 3~50（默认 32）|
+用 Micro-USB 数据线连接开发板与电脑，点击“连接串口”，选择开发板的虚拟串口。确认接收帧数持续增加后，按以下顺序操作。
 
-### 输出格式
+| 页面 | 操作 | 读数与结果 |
+| --- | --- | --- |
+| 实时显示 | 前后移动反射板，检查目标状态和信号 | 往返时间、单程时间、时间波动、信号强度及趋势图 |
+| 空气光速实验 | 输入尺量板位，停稳后点“记录一点”。在多个位置重复，再点“计算光速” | 板位与往返时间的散点图、拟合直线和空气等效速度 |
+| 介质实验 | 填写空气速度，逐组输入样品长度和有样品时的板位，点“记录当前时间”。取走样品，移板至示值相符，填入新板位 | 最近 32 帧的稳定值、各组相对群折射率、介质速度及平均值 |
 
-```
-CONT,156,1040,520,tgts=2,t0=52mm/s0/sig15kcps,t1=156mm/s0/sig240kcps,spr=2,avg=32
-      │    │    │         │        │                    │                 └过采样数
-      │    │    │         │        │                    └中间50%样本极差(稳定性)
-      │    │    │         │        └各目标: 距离/状态/信号强度
-      │    │    │         └目标数
-      │    │    └单程时间 ps
-      │    └往返时间 ps
-      └滤波后距离 mm
+介质页面由实验者判断时间是否匹配。每次移板后，先等旧读数移出窗口。按单帧 200 ms 的测量预算估算，换入 32 帧约需 6.4 s。更换材料时请分别保存记录、分组计算，避免把不同材料一起平均。
 
-DATA,<已知mm>,<示值mm>,<往返ps>,<单程ps>          # MEAS 采集点
-RESULT_AIR,<斜率>,<截距>,<光速m/s>,<误差%>        # CALC 结果
-RESULT_MED,<厚度>,<t_ref>,<t_med>,<n>,<v_m/s>     # MAT 结果
-```
+## 从示值计算传播速度
 
-## 软件架构要点（开发者）
+**空气标定。** 探头驱动输出测距值 $d$（mm），终端按 $t=2\times10^9d/c_0$ 换算往返时间示值（ps），其中 $c_0=299792458$ m/s。用独立尺量的板位 $x$（cm）拟合 $t=kx+b$，得
 
-- **软件 I2C（~330kHz 快速模式）**：规避 F103 硬件 I2C 著名 errata；SDA 方向切换用直接 CRL 寄存器写（~30 周期 vs GPIO_Init ~150 周期）；16 位寄存器地址（VL53L4CX 格式：regH, regL 大端）
-- **无全局 C++ 构造**：传感器对象 placement new 到静态缓冲（aligned 8），避免链接器拖入 atexit/malloc/new-delete 全套（省 ~2.5KB）
-- **迷你 UART_Printf**：自实现 %d/%u/%x/%s/%c/%lu，绕开 newlib vsnprintf 无条件链接的 ~7KB dtoa 浮点代码；浮点输出用 `fmt_float` 定点格式化（×10^n 手动转换）
-- **LCD 防闪烁**：静态布局只画一次，数值区域局部 FillRect 覆盖更新
-- **C/C++ 混链**：main.c 纯 C，ULD 是 C++；接口层 `extern "C"`（vl53l4cx_sensor.h），链接 `-lstdc++ -lsupc++`
-- **XSHUT 复位**：L4_Init 里拉低 10ms → 拉高等 1.5s（数据手册要求 1.2s 启动）→ WaitDeviceBooted → DataInit → LONG 模式 → 200ms TB → StartMeasurement
+$$
+v_{\mathrm{air}}=\frac{2\times10^{10}}{k}\quad(\mathrm{m/s}).
+$$
 
+因时间示值已使用已知的真空光速换算，斜率反映装置在空气中的测量尺度。用此方法得到的是空气等效速度。
 
-## 旧版 Python 上位机工具
+**等时间移板。** 样品长度为 $L$，放入和移去样品时的匹配板位分别为 $x_m$ 和 $x_a$。令 $D=x_a-x_m$，三个长度用同一单位。样品引入的往返延迟恰由移板增加的空气光程补偿，因而
 
-```bash
-pip install pyserial numpy matplotlib
+$$
+n_r=1+\frac{D}{L},\qquad v_m=\frac{v_{\mathrm{air}}}{n_r}=v_{\mathrm{air}}\frac{L}{L+D}.
+$$
 
-python tools/monitor.py --port COM3      # 实时监控 + 动态绘图
-python tools/analyze.py --plot xxx.csv   # 离线分析
+固定时间偏移在比较中抵消，计算时无需代入拟合截距。$n_r$ 是相对于空气的群折射率。比较文献值时应选取 940 nm 附近的群速度。多组数据先逐点求速度，再取算术平均。
+
+## 数据采集与保存
+
+网页连接后发送 `RAW`，收到 `RAW,1` 后开始处理数据。每帧至多包含 4 个目标。
+
+```text
+FRAME,序号,板上毫秒计时,返回码,目标数[,距离mm/目标状态/信号/环境光...]
 ```
 
-> monitor.py 的解析格式仍是 VL53L0X 时代的 3 字段 `CONT,d,t`；当前固件输出扩展字段（tgts/t0/t1/spr），图表可用但新增字段未显示——待更新。
+- 信号和环境光字段以 0.1 Mcps 为单位。板上毫秒计时用于检查采样间隔，光的往返时间由各目标的测距值换算。
+- 终端选取返回码为 0、目标状态为 0、距离在 20 mm 至 8000 mm 之间（不含上限）的读数。排序后以大于 12 mm 的相邻间隔分组，结合读数个数与信号强度优先选择较远的候选组。
+- 选中组两端各去掉四分之一的读数，个数向下取整，对剩余读数取平均。时间波动按该组截尾前的极差换算。
+- 空气采点用 `MARK` 标记起点，跳过可能已在积分的首帧，再收集指定数量的新帧。介质页面固定使用最近 32 帧。
+- 关闭或刷新网页前，点击“导出原始记录”保存本次采集的 JSONL 文件。手填的介质表格存放在浏览器本地，请另存材料名称、长度、两次板位和参考时间，便于将实验条件与原始帧对应。
 
-## 参考
+若串口已连接但帧数不变，请检查 USB 数据线、串口占用和固件版本。若持续出现 `-2`，表示等待探头新帧超时，可检查探头供电、I²C 和 XSHUT 接线，并将开发板与探头一起断电重启。
 
-- [PhysicsOpenLab — Light Speed Measure with ToF Sensor](https://physicsopenlab.org/2018/09/21/light-speed-measure-with-a-time-of-flight-tof-sensor/)
-- [stm32duino/VL53L4CX](https://github.com/stm32duino/VL53L4CX)（ULD 驱动来源）
-- [UM2923 — VL53L4CX ULD 用户手册](https://www.st.com/resource/en/user_manual/um2923-a-guide-to-using-the-vl53l4cx-timeofflight-sensor-with-extended-distance-measurement-stmicroelectronics.pdf)
-- [VL53L4CX Datasheet](https://www.st.com/resource/en/datasheet/vl53l4cx.pdf)
+## 源码入口
+
+| 文件 | 功能 |
+| --- | --- |
+| [VL53L4CX_ULD/vl53l4cx_sensor.cpp](VL53L4CX_ULD/vl53l4cx_sensor.cpp) | 探头初始化、测量方式配置和多目标读取 |
+| [Src/main.c](Src/main.c) | 采集循环、帧序号、命令处理和屏幕显示 |
+| [Src/usb_cdc.c](Src/usb_cdc.c) | USB 虚拟串口收发 |
+| [tools/time-model.js](tools/time-model.js) | 帧解析、回波筛选、空气拟合、等时间移板计算 |
+| [tools/time-ui.js](tools/time-ui.js) | Web Serial 通信、采点、绘图和数据导出 |
+
+## 技术资料
+
+- [STMicroelectronics · VL53L4CX 数据手册](https://www.st.com/resource/en/datasheet/vl53l4cx.pdf)
+- [STMicroelectronics · VL53L4CX 用户手册 UM2923](https://www.st.com/resource/en/user_manual/um2923-a-guide-to-using-the-vl53l4cx-timeofflight-sensor-with-extended-distance-measurement-stmicroelectronics.pdf)
+- [STM32duino · VL53L4CX 驱动源码](https://github.com/stm32duino/VL53L4CX)
