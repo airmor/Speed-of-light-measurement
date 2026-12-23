@@ -76,6 +76,7 @@ int32_t L4_Poll(uint16_t *dist_mm, uint32_t timeout_ms)
 {
     uint8_t ready = 0;
     uint32_t start = millis();
+    last_target_count = 0; /* A failed poll must not repeat targets from the previous frame. */
 
     if (sensor == 0) return L4_ERR_INIT;
 
@@ -84,6 +85,7 @@ int32_t L4_Poll(uint16_t *dist_mm, uint32_t timeout_ms)
         if (sensor->VL53L4CX_GetMeasurementDataReady(&ready) != VL53L4CX_ERROR_NONE)
             return L4_ERR_DATA;
         if (ready) break;
+        Delay_ms(2);  /* Release the bus between readiness checks. */
     } while (millis() - start < timeout_ms);
 
     if (!ready) return L4_ERR_TIMEOUT;
@@ -122,7 +124,8 @@ int32_t L4_Poll(uint16_t *dist_mm, uint32_t timeout_ms)
        physics (reflector = farthest) and keep the far one. No action. */
 
     /* Re-arm for next measurement */
-    sensor->VL53L4CX_ClearInterruptAndStartMeasurement();
+    if (sensor->VL53L4CX_ClearInterruptAndStartMeasurement() != VL53L4CX_ERROR_NONE)
+        return L4_ERR_DATA;
 
     if (best < 0) return L4_ERR_NOTARGET;
 

@@ -22,6 +22,7 @@
 #include "delay.h"
 #include "i2c.h"
 #include "uart.h"
+#include "usb_cdc.h"
 #include "lcd.h"
 #include "vl53l4cx_sensor.h"
 #include <string.h>
@@ -31,7 +32,7 @@
 extern uint32_t millis(void);
 
 /* ---- 硬件引脚 ---- */
-/* LED: PC13 | I2C: PB6/PB7 | UART: PA9/PA10 | LCD: SPI1+PA3/PA4/PA8/PB1 */
+/* LED: PC13 | I2C: PB6/PB7 | USB CDC: PA11/PA12 | LCD: SPI1+PA3/PA4/PA8/PB1 */
 /* XSHUT: PB0 (由 L4 驱动) | GPIO1: PA1 (未用, I2C 轮询) */
 
 /* ---- 测量参数 ---- */
@@ -147,11 +148,26 @@ static uint8_t read_measurement(uint16_t *dist, int32_t *last_err,
     uint16_t n_readings = 0;
     uint16_t n_samples = 0;
     int32_t  err = L4_OK;
+    uint8_t consecutive_timeouts = 0;
+    uint8_t retried = 0;
 
     /* ---- 采样: 收集每次测量的全部有效目标 ---- */
-    for (uint8_t i = 0; i < avg_count && n_samples < AVG_MAX_SAMPLES; i++) {
+    for (uint8_t attempts = 0; attempts < avg_count; ) {
+        attempts++;
         uint16_t d;
         int32_t r = L4_Poll(&d, 1000);
+        consecutive_timeouts = r == L4_ERR_TIMEOUT ? consecutive_timeouts + 1 : 0;
+        if (consecutive_timeouts == 2) {
+            /* Restart once, collecting a fresh batch after XSHUT reset. */
+            err = L4_ERR_TIMEOUT;
+            if (retried) break;
+            retried = 1;
+            consecutive_timeouts = attempts = 0;
+            n_samples = n_readings = 0;
+            err = L4_Init();
+            if (err != L4_OK) break;
+            continue;
+        }
         if (r != L4_OK) { err = r; continue; }
         n_samples++;
 
@@ -308,14 +324,13 @@ static void lcd_meas_layout(void)
     LCD_Clear(LCD_BLACK);
     LCD_Print(6, 0, "Light Speed", LCD_CYAN, LCD_BLACK);
     LCD_Print(0, 2, "Mode:", LCD_WHITE, LCD_BLACK);
-    /* 数值行用大字体 (12x24), 标签在左侧小字体 */
+    /* 标签、数值和单位共用 8x16 字符网格。 */
     LCD_Print(0, 4,  "Dist", LCD_WHITE, LCD_BLACK);
     LCD_Print(0, 7,  "Trip", LCD_WHITE, LCD_BLACK);
     LCD_Print(0, 10, "1Way", LCD_WHITE, LCD_BLACK);
-    /* 单位 (大字体可显示的字符) */
-    LCD_DrawStringBig(19 * 12, 4 * 24,  "m", LCD_GRAY, LCD_BLACK);   /* mm 近似: m */
-    LCD_DrawStringBig(19 * 12, 7 * 24,  "p", LCD_GRAY, LCD_BLACK);   /* ps */
-    LCD_DrawStringBig(19 * 12, 10 * 24, "p", LCD_GRAY, LCD_BLACK);
+    LCD_Print(15, 4,  "mm", LCD_GRAY, LCD_BLACK);
+    LCD_Print(15, 7,  "ps", LCD_GRAY, LCD_BLACK);
+    LCD_Print(15, 10, "ps", LCD_GRAY, LCD_BLACK);
     /* 稳定性 + 光强诊断行 */
     LCD_Print(0, 13, "IQR:", LCD_WHITE, LCD_BLACK);
     LCD_Print(7, 13, "mm", LCD_GRAY, LCD_BLACK);
@@ -342,16 +357,13 @@ static void lcd_show_meas(const char *mode, uint16_t dist, uint32_t time_ps,
     LCD_FillRect(6 * 8, 2 * 16, 10 * 8, 16, LCD_BLACK);
     LCD_Print(6, 2, mode, LCD_YELLOW, LCD_BLACK);
 
-    /* 数值: 大字体, 从 x=48px 起 (标签 6 小字符宽后) */
-    LCD_FillRect(48, 4 * 24, 17 * 12, 24, LCD_BLACK);
-    LCD_DrawIntBig(48, 4 * 24, dist, LCD_GREEN, LCD_BLACK);
-
-    LCD_FillRect(48, 7 * 24, 17 * 12, 24, LCD_BLACK);
-    LCD_DrawIntBig(48, 7 * 24, time_ps, LCD_GREEN, LCD_BLACK);
-
-    LCD_FillRect(48, 10 * 24, 17 * 12, 24, LCD_BLACK);
-    LCD_DrawIntBig(48, 10 * 24, time_ps / 2, LCD_GREEN, LCD_BLACK);
-
+    /* Clear the previous digits when a reading becomes shorter. */
+    LCD_FillRect(6 * 8, 4 * 16, 8 * 8, 16, LCD_BLACK);
+    LCD_PrintInt(6, 4, dist, LCD_GREEN, LCD_BLACK);
+    LCD_FillRect(6 * 8, 7 * 16, 8 * 8, 16, LCD_BLACK);
+    LCD_PrintInt(6, 7, time_ps, LCD_GREEN, LCD_BLACK);
+    LCD_FillRect(6 * 8, 10 * 16, 8 * 8, 16, LCD_BLACK);
+    LCD_PrintInt(6, 10, time_ps / 2, LCD_GREEN, LCD_BLACK);
     /* IQR 行: 稳定 (≤3mm 绿) / 波动 (≤10mm 黄) / 不稳 (>10mm 红) */
     LCD_FillRect(4 * 8, 13 * 16, 3 * 8, 16, LCD_BLACK);
     if (spread_mm != 0xFFFF) {
@@ -441,7 +453,7 @@ static void cmd_help(void)
     UART_Printf("=== Light Speed Experiment (VL53L4CX) ===\r\n");
     UART_Printf("Output: round-trip time (ps), farthest valid target\r\n");
     UART_Printf("Commands:\r\n");
-    UART_Printf("  HELP / INFO / CONT / STOP\r\n");
+    UART_Printf("  HELP / CONT / STOP / POINT <id>\r\n");
     UART_Printf("  MEAS <mm>   - air data point at known distance\r\n");
     UART_Printf("  CALC        - linear regression -> speed of light\r\n");
     UART_Printf("  CLEAR       - clear air data\r\n");
@@ -667,8 +679,71 @@ static void cmd_medium_mat(uint16_t thickness_mm)
 
 /* ---- 连续测量模式 ---- */
 
+/* A tagged point starts a new acquisition after the request is received. */
+static void emit_measurement(const char *request_id)
+{
+    uint16_t dist;
+    uint32_t time_ps;
+    int32_t  err = L4_OK;
+    uint16_t spread = 0xFFFF;
+    uint16_t sig = 0xFFFF;
+    uint8_t  r = read_measurement(&dist, &err, &spread, &sig);
+    if (r == 0) {
+        time_ps = dist_to_time_ps(dist);
+        /* 全目标诊断: 距离 + 状态 + 信号强度 (反射膜应明显强) */
+        L4_Target_t tg[L4_MAX_TARGETS];
+        int32_t  n = L4_GetTargetsFull(tg);
+        if (request_id) UART_Printf("POINT,%s", request_id);
+        else UART_Printf("CONT");
+        UART_Printf(",%d,%lu,%lu", dist, time_ps, time_ps / 2);
+        UART_Printf(",tgts=%d", (int)n);
+        for (int32_t i = 0; i < n; i++)
+            UART_Printf(",t%d=%dmm/s%d/sig%d.%d",
+                        (int)i, (int)tg[i].dist_mm,
+                        (int)tg[i].status,
+                        (int)(tg[i].signal_mcps_x10 / 10),
+                        (int)(tg[i].signal_mcps_x10 % 10));
+        UART_Printf(",spr=%d", (int)spread);
+        UART_Printf(",sig=%d.%d", (int)(sig / 10), (int)(sig % 10));
+        UART_Printf(",clu=%d/%d", (int)meas_diag.sel_count,
+                    (int)meas_diag.n_samples);
+        UART_Printf(",clusters=%d,avg=%d\r\n", (int)meas_diag.n_clusters, (int)avg_count);
+        lcd_show_meas("Cont", dist, time_ps, spread, sig);
+    } else {
+        if (request_id) UART_Printf("POINT,%s,ERR,%d\r\n", request_id, (int)err);
+        else UART_Printf("CONT,ERR,%d\r\n", (int)err);
+    }
+}
+
+/* Each FRAME is one poll attempt. Targets are sent before any host filtering. */
+static uint8_t raw_stream = 1;
+static uint32_t frame_sequence;
+static void stream_frame(void)
+{
+    static uint8_t timeouts;
+    uint16_t preview_mm = 0;
+    int32_t status = L4_Poll(&preview_mm, 1000);
+    uint32_t tick = millis();
+    L4_Target_t targets[L4_MAX_TARGETS];
+    int32_t count = L4_GetTargetsFull(targets);
+    UART_Printf("FRAME,%lu,%lu,%d,%d", ++frame_sequence, tick, (int)status, (int)count);
+    for (int32_t i = 0; i < count; ++i) {
+        UART_Printf(",%d/%d/%u/%u", (int)(int16_t)targets[i].dist_mm, (int)targets[i].status,
+                    (unsigned)targets[i].signal_mcps_x10, (unsigned)targets[i].ambient_mcps_x10);
+    }
+    UART_Printf("\r\n");
+    if (status == L4_OK) {
+        lcd_show_meas("Raw", preview_mm, dist_to_time_ps(preview_mm), 0xffff, L4_SelectedSignal());
+    }
+    timeouts = status == L4_ERR_TIMEOUT ? timeouts + 1 : 0;
+    if (timeouts == 2) {
+        timeouts = 0;
+        UART_Printf("REINIT,%d\r\n", (int)L4_Init());
+    }
+}
 static void cmd_continuous(void)
 {
+    raw_stream = 0;
     continuous_mode = 1;
     UART_Printf("CONT_MODE_ON\r\n");
 }
@@ -697,11 +772,27 @@ static void process_command(char *cmd)
     if (strcmp(token, "HELP") == 0) {
         cmd_help();
     }
+    else if (strcmp(token, "RAW") == 0) {
+        raw_stream = 1;
+        continuous_mode = 1;
+        UART_Printf("RAW,1\r\n");
+    }
+    else if (strcmp(token, "MARK") == 0) {
+        arg = strtok(NULL, " ,\r\n");
+        if (raw_stream && arg && strlen(arg) <= 16 && strspn(arg, "0123456789") == strlen(arg))
+            UART_Printf("MARK,%s,%lu\r\n", arg, frame_sequence);
+    }
     else if (strcmp(token, "CONT") == 0) {
         cmd_continuous();
     }
     else if (strcmp(token, "STOP") == 0) {
         cmd_stop();
+    }
+    else if (strcmp(token, "POINT") == 0) {
+        arg = strtok(NULL, " ,\r\n");
+        if (arg && strlen(arg) <= 16 && strspn(arg, "0123456789") == strlen(arg))
+            emit_measurement(arg);
+        else UART_Printf("ERROR,usage: POINT <numeric id>\r\n");
     }
     else if (strcmp(token, "AVG") == 0) {
         arg = strtok(NULL, " ,\r\n");
@@ -751,7 +842,7 @@ int main(void)
     /* ---- 初始化 ---- */
     Delay_Init();
     led_init();
-    UART_Init(115200);
+    CDC_Init();
     I2C_Init();
     LCD_Init();
 
@@ -799,44 +890,17 @@ int main(void)
     /* ---- 主循环 ---- */
     uint32_t cont_timer = 0;
     while (1) {
-        if (UART_HasLine()) {
-            uint16_t len = UART_GetLine(cmd_buf, sizeof(cmd_buf));
-            if (len > 0) process_command(cmd_buf);
-        }
+        if (CDC_GetLine(cmd_buf, sizeof(cmd_buf))) process_command(cmd_buf);
 
         /* 连续测量: 每周期完成 avg_count 次过采样 + 中位数滤波 */
         if (continuous_mode) {
-            if (cont_timer == 0 || (millis() - cont_timer) >= 1000) {
+            if (raw_stream) {
+                stream_frame();
+                led_toggle();
+            } else if (cont_timer == 0 || (millis() - cont_timer) >= 1000) {
                 cont_timer = millis();
 
-                uint16_t dist;
-                uint32_t time_ps;
-                int32_t  err = L4_OK;
-                uint16_t spread = 0xFFFF;
-                uint16_t sig = 0xFFFF;
-                uint8_t  r = read_measurement(&dist, &err, &spread, &sig);
-                if (r == 0) {
-                    time_ps = dist_to_time_ps(dist);
-                    /* 全目标诊断: 距离 + 状态 + 信号强度 (反射膜应明显强) */
-                    L4_Target_t tg[L4_MAX_TARGETS];
-                    int32_t  n = L4_GetTargetsFull(tg);
-                    UART_Printf("CONT,%d,%lu,%lu", dist, time_ps, time_ps / 2);
-                    UART_Printf(",tgts=%d", (int)n);
-                    for (int32_t i = 0; i < n; i++)
-                        UART_Printf(",t%d=%dmm/s%d/sig%d.%d",
-                                    (int)i, (int)tg[i].dist_mm,
-                                    (int)tg[i].status,
-                                    (int)(tg[i].signal_mcps_x10 / 10),
-                                    (int)(tg[i].signal_mcps_x10 % 10));
-                    UART_Printf(",spr=%d", (int)spread);
-                    UART_Printf(",sig=%d.%d", (int)(sig / 10), (int)(sig % 10));
-                    UART_Printf(",clu=%d/%d", (int)meas_diag.sel_count,
-                                (int)meas_diag.n_samples);
-                    UART_Printf("\r\n");
-                    lcd_show_meas("Cont", dist, time_ps, spread, sig);
-                } else {
-                    UART_Printf("CONT,ERR,%d\r\n", (int)err);
-                }
+                emit_measurement(NULL);
                 led_toggle();
             }
         }

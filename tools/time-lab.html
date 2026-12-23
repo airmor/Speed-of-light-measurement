@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>光速测量实验台</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eef3f5;color:#172f3d;font:15px/1.5 "Segoe UI","Microsoft YaHei",sans-serif}main{max-width:1240px;margin:auto;padding:24px}header,nav,.row,.controls{display:flex;align-items:center;flex-wrap:wrap;gap:12px}header{justify-content:space-between}h1{font-size:26px;margin:0}h2{font-size:17px;margin:0 0 12px}button,select,input{font:inherit;border:1px solid #abbdc5;background:white;color:inherit;border-radius:6px;padding:7px 12px}button{cursor:pointer}button:disabled{opacity:.5;cursor:default}.primary,nav button[aria-pressed=true]{background:#09665e;color:white;border-color:#09665e}nav{margin:20px 0 14px;gap:6px}.card,article{background:white;border:1px solid #d5dfe2;border-radius:10px;padding:16px}.metrics{display:grid;grid-template-columns:1.5fr repeat(3,1fr);gap:10px}.metrics strong{display:block;font-size:clamp(24px,3vw,38px);font-variant-numeric:tabular-nums}.hero{background:#12434a;color:white}small{font-size:13px}section,.row,article{margin-top:12px}.grid{display:grid;grid-template-columns:2fr 1fr;gap:12px}.controls{align-items:end}.controls label{display:grid;gap:3px}.controls input{width:115px}.panel{overflow:auto}table{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums}th,td{padding:7px;text-align:left;border-bottom:1px solid #e3eaec;white-space:nowrap}th{color:#536b78}canvas{display:block;width:100%;height:255px}output{display:block;font-weight:600;color:#095e58;margin-top:10px}#message{min-height:23px;color:#764318}p{margin:6px 0}.sub{color:#526c77}.status{font-weight:600}[hidden]{display:none!important}@media(max-width:800px){main{padding:12px}.metrics{grid-template-columns:repeat(2,1fr)}.grid{grid-template-columns:1fr}}
+.specs dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px 20px;margin:0}
+.specs dt{font-size:13px;color:#526c77}.specs dd{margin:2px 0 0;font-weight:600}
+.specs footer{margin-top:12px;font-size:13px}.specs a{color:#09665e;margin-right:14px}
+#mediumRows input{width:125px}
+#mediumRows td:nth-child(6),#mediumRows td:nth-child(7){color:#09665e;font-weight:600}
+#mediumRows strong{display:inline-block;min-width:7ch;margin-right:8px;font-size:16px}
+#mediumRows .saveTrip{padding:7px 9px}
+#mediumPanel .controls input{width:180px}
+#mediumPanel .sub{margin:12px 0}
+</style>
+<main>
+<header><h1>光速测量实验台</h1><div><span id="link" class="status">串口未连接</span>　<button id="connect">连接串口</button></div></header>
+<nav aria-label="实验模式"><button data-mode="live" aria-pressed="true">实时显示</button><button data-mode="air" aria-pressed="false">空气光速实验</button><button data-mode="medium" aria-pressed="false">介质实验</button></nav>
+<div class="metrics"><div class="card hero"><span id="tripLabel">换算往返时间</span> <small>ps</small><strong id="trip">—</strong></div><div class="card">单程时间 <small>ps</small><strong id="one">—</strong></div><div class="card" title="选中回波簇最大与最小往返时间之差">往返时间波动 <small>ps</small><strong id="spread">—</strong></div><div class="card">平均信号 <small>Mcps</small><strong id="signal">—</strong></div></div>
+<div class="row"><label id="windowControl">电脑筛选窗口 <select id="windowSize"><option>4</option><option>8</option><option>16</option><option selected>32</option><option>64</option><option>128</option></select> 帧</label>
+<span id="streamStats">已接收 0 帧</span><button id="exportFrames" disabled>导出原始记录</button></div>
+<p id="message" role="status"></p>
+<section id="mediumPanel" class="card" hidden>
+<h2>等时间移板法</h2>
+<div class="controls">
+<label>实测空气光速（m/s）<input id="airSpeed" type="number" min="0" step="any" placeholder="如 2.98e8"></label>
+<button class="primary" id="addGroup">＋ 添加一组</button>
+</div>
+<p class="sub">填好有介质的位置，等 32 帧读数稳定后点「记录当前时间」。移除介质并移动反射板，等实时读数与本组记录相符，再填无介质位置。</p>
+<div class="panel"><table><thead><tr><th>组</th><th>介质长度 L（cm）</th><th>有介质 x（cm）</th><th>参考往返时间（ps）</th><th>等时间无介质 x（cm）</th><th>相对折射率 n</th><th>介质光速（m/s）</th><th></th></tr></thead>
+<tbody id="mediumRows"></tbody></table></div>
+<output id="mediumResult"></output>
+</section>
+<section id="experiment" class="card" hidden><h2>空气光速采点</h2>
+<div class="controls">
+<label>尺量位置 x（cm）<input id="position" type="number" min="0" step="any"></label>
+<button class="primary" id="record">记录一点</button><button id="calculate">计算光速</button><button id="undo">撤销上一点</button></div>
+<output id="result"></output>
+<div class="panel"><table><thead id="pointHead"></thead><tbody id="points"></tbody></table></div></section>
+<div class="grid"><article><div class="controls"><h2 id="graphTitle">实时趋势</h2><select id="series" aria-label="趋势图指标"><option value="trip">往返时间（ps）</option><option value="spread">时间波动（ps）</option><option value="signal">平均信号（Mcps）</option><option value="one">单程时间（ps）</option></select></div><canvas id="graph" aria-label="测量数据图线"></canvas><p id="legend" class="sub"></p></article>
+<article><h2>电脑筛选结果</h2><p id="sampling">设定 — 次 · 成功 — 帧</p><p id="clusters">回波簇 — 组 · 选中 — 个读数</p><h2 style="margin-top:20px">最近一帧回波 <small id="count"></small></h2>
+<table><thead><tr><th>目标</th><th>往返 ps</th><th>Mcps</th><th>状态</th></tr></thead><tbody id="targets"></tbody></table></article></div>
+<section class="card specs" aria-labelledby="sensor-specs"><h2 id="sensor-specs">VL53L4CX 光学与采样参数</h2>
+<dl>
+<div><dt>红外激光标称波长</dt><dd>940 nm（VCSEL）</dd></div>
+<div><dt>光波频率（由波长换算）</dt><dd>约 319 THz</dd></div>
+<div><dt>激光脉冲重复频率</dt><dd>测距时使用两种频率</dd></div>
+<div><dt>接收视场角</dt><dd>18°</dd></div>
+<div><dt>当前固件单帧测量预算</dt><dd>200 ms（对应约 5 帧/秒）</dd></div>
+</dl>
+<footer><a href="https://www.st.com/resource/en/datasheet/vl53l4cx.pdf" target="_blank" rel="noopener">ST 数据手册</a><a href="https://community.st.com/imaging-sensors-49/vl53l4cx-vcsel-optical-power-151501" target="_blank" rel="noopener">ST 工程师对脉冲频率的说明</a></footer>
+</section></main>
+<script src="time-model.js"></script><script src="time-ui.js"></script></html>

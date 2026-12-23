@@ -1,54 +1,20 @@
 # 光速测量实验 — STM32F103C8T6 + VL53L4CX
 
-利用 VL53L4CX 多目标飞行时间 (Time-of-Flight) 激光传感器，测量光在空气中的传播速度和介质折射率。
+本分支 `vl53l4cx_newUI` 包含单片机固件和浏览器实验终端，支持实时显示、空气标定和等时间移板测量。实验数据由开发板通过 Micro-USB 虚拟串口传输。ST-LINK 用于 SWD 烧录。
 
-> **分支说明**：`main` 分支为 VL53L0X 版本（单目标），`vl53l4cx` 分支为当前版本——使用 ST 官方 ULD 驱动，支持最多 4 目标同时检测，专为"透过介质的透射光 vs 前表面反射干扰"场景设计。
+## 使用实验终端
 
-## 实验原理
+1. 按下文接线并烧录 Release 固件。用支持数据传输的 Micro-USB 线接入电脑。开发板的 USB 数据端需接至 PA11 和 PA12。
+2. 在电脑端用支持 Web Serial 的 Chrome 或 Edge 打开 [tools/time-lab.html](tools/time-lab.html)。同目录保留 `time-model.js` 和 `time-ui.js`。连接对应的串口，检查帧计数与回波状态。
+3. 在空气中改变反射板位置，每处停稳后输入尺量板位（cm）并采点。用至少两个不同位置的时间示值拟合直线。若斜率 k 以 ps/cm 计，空气等效速度为 2×10¹⁰/k m/s。终端用 2×10⁹ d/c₀ 将测距值 d（mm）换算成往返时间（ps），测量尺度依赖已知的真空光速 c₀。
+4. 在介质实验页填入实测空气速度 vₐ（m/s）。样品紧贴发射口，填写长度 L 和板位 xₘ，点击“记录当前时间”。取走样品，向外移板，待 32 帧窗口更新、示值与记录时间匹配后填写 xₐ。三个长度均为 cm。终端计算相对群折射率 nᵣ = 1 + (xₐ − xₘ)/L 和介质速度 vₐ/nᵣ。每组单独记录。
+5. 关闭或刷新前导出 JSONL 原始帧。另存介质各组的材料、长度、两次板位和参考时间。手填表格保存在当前浏览器的本地存储中。
 
-VL53L4CX 发射 940nm 激光脉冲，SPAD 阵列对回波做**光子直方图计数**，单次测量可分离视场内最多 4 个独立反射目标。
+## 数据传输与筛选
 
-### 多回波物理模型（本实验的核心）
+网页通过 `RAW` 开启逐帧模式。固件发送 `FRAME,序号,毫秒计时,返回码,目标数[,距离mm/状态/信号/环境光...]`，信号与环境光以 0.1 Mcps 计。单帧预算为 200 ms，每帧最多包含 4 个目标。空气采点使用 `MARK` 划定边界，跳过第一帧后收集新帧。
 
-光穿过介质打到反射板时，传感器同时收到多个回波：
-
-```
-回波①  介质前表面反射 — 只走空气，距离显示为前表面位置（干扰）
-回波②  透射光穿过介质 → 反射板 → 再穿回（要测的）
-回波③  介质内部多次反射（极弱，通常检测不到）
-```
-
-关键物理事实：**反射板是光路终点，透射回波必然是最远的有效目标**。程序自动选取"有效状态中距离最远的目标"，天然排除前表面干扰——无需猜测哪个是 Target[1]（目标数量会随介质/角度变化，位置不保证有序）。
-
-### 空气中光速
-
-在已知距离 $d$ 处放反射板，传感器内部按 $d = c_0 t/2$ 用真空光速换算距离。对"已知距离 vs 往返时间"做线性回归：
-
-$$t = \frac{2}{c} \cdot d \quad\Rightarrow\quad c = \frac{2}{\text{斜率}}$$
-
-往返时间由示值距离反算：$t = 2d / c_0$（皮秒级，100mm 对应 ~667ps）。
-
-### 介质折射率
-
-空气参考 $d_{ref}$ → 放入厚度 $L$ 介质测得 $d_{med}$（显示距离虚增，因为介质中光更慢）：
-
-$$n = 1 + \frac{d_{med} - d_{ref}}{L}, \qquad v = \frac{c_0}{n}$$
-
-程序内置合理性检查：$\Delta d$ 必须满足 $0 < \Delta d < 0.7L$（对应 $n < 1.7$），否则报错（说明目标选取错误或测量异常）。
-
-## 高精度测量策略
-
-数据稳定性的三个层次：
-
-| 层 | 手段 | 参数 |
-|----|------|------|
-| 硬件积分 | Timing Budget = **200ms**（最长档） | 5Hz 硬件刷新率，光子积累最大化，直方图峰最尖锐 |
-| 距离模式 | **LONG** 模式 | 最长测距 + 完整多目标直方图处理 |
-| 软件滤波 | **截尾均值**：N 次采样排序，丢弃两端各 25%，平均中间 50% | 默认 N=32；跳变值只要少于 25% 完全不影响结果 |
-
-单次完整读数 ~7 秒（32 样本 × 200ms）。串口输出的 `spr`（中间 50% 样本极差）是稳定性指标：正常 < 3mm，> 10mm 说明目标不稳。
-
-**信号强度诊断**：每个目标带 `sig`（kcps 千光子/秒）。反射板（反光膜）的信号强度应比前表面回波强数倍——若透射目标 `sig` 过低，该数据点应作废。
+电脑筛除错误帧、无效目标和范围外的读数。距离排序后，间隔超过 12 mm 即另分一组。先按读数个数和信号强度筛选，再优先取较远的候选组。选定组两端各去掉四分之一（向下取整），对余下读数求平均。显示波动按该组截尾前的极差换算。调节时小幅移动反射板，核对所选回波是否随板移动。
 
 ## 硬件连接
 
@@ -74,8 +40,8 @@ $$n = 1 + \frac{d_{med} - d_{ref}}{L}, \qquad v = \frac{c_0}{n}$$
 
 | 其他 | STM32 | 说明 |
 |------|-------|------|
-| USB-TTL RX | PA9 (TX) | 串口输出 115200 8N1 |
-| USB-TTL TX | PA10 (RX) | 串口输入 |
+| Micro-USB D− | PA11 | USB CDC 数据线（板上已连接） |
+| Micro-USB D+ | PA12 | USB CDC 数据线（板上已连接） |
 | LED | PC13 | 板载 LED（测量时翻转）|
 
 > **无需外部上拉电阻**：I2C 驱动为推挽输出 + 方向切换架构（非开漏），SCL/SDA 直连即可。调试口 SWDIO=PA13 / SWCLK=PA14 保持空闲。
@@ -89,9 +55,10 @@ light/
 ├── stm32f103x8_flash.ld      # 链接脚本（栈检查 2KB）
 ├── flash.bat                 # ST-Link 一键烧录脚本（自动找 Release/Debug）
 ├── Src/
-│   ├── main.c                # 主程序：命令解析 + 截尾均值滤波 + LCD 布局
+│   ├── main.c                # 命令解析、逐帧采集及 LCD 显示
+│   ├── usb_cdc.c             # USB CDC 虚拟串口
 │   ├── i2c.c                 # 软件 I2C 快速模式（直接 CRL 寄存器方向切换）
-│   ├── uart.c                # USART1 + 迷你 printf（无浮点，省 7KB flash）
+│   ├── uart.c                # USB CDC 文本协议的迷你 printf（无浮点，省 7KB flash）
 │   ├── lcd.c                 # ST7789 驱动 + 8×16 字库
 │   ├── delay.c               # SysTick 1ms + millis()（HCLK 72MHz 时基）
 │   ├── stm32f10x_it.c        # 中断向量
@@ -108,36 +75,23 @@ light/
 │   └── vl53l4cx_class.h      #   修改过的类头（剥离 Arduino 依赖）
 ├── Libraries/                # STM32 标准外设库 + CMSIS
 ├── cmake/                    # files.cmake / flags.cmake / 工具链
-└── tools/                    # monitor.py 实时监控 / analyze.py 离线分析
+└── tools/                    # time-lab.html、time-model.js、time-ui.js 及旧版 Python 工具
 ```
-
-★ 标记的三个文件是移植核心——其余 ULD 文件与 [stm32duino/VL53L4CX](https://github.com/stm32duino/VL53L4CX) 逐字节一致。
 
 ## 编译与烧录
 
-### 编译（STM32CubeIDE for VS Code 扩展）
+将 CMake、Ninja 和 GNU Arm Embedded 工具链加入 PATH，在本目录执行
 
-1. VS Code 打开 `light/` 文件夹
-2. 构建配置选 **Release**（`-Os`，Flash 占用 75%）
-3. `Ctrl+Shift+B` 构建，生成 `build/Release/light.elf/.hex`
-
-> Flash 用量 ~48KB/64KB。Debug 构建（-O0）会溢出 64KB，请用 Release。
-
-### 烧录（ST-Link，SWD）
-
-**一键脚本**：双击 `flash.bat`（自动优先烧 Release 产物，回退 Debug）。
-
-**命令行**：
-
-```bash
-"C:\...\STM32_Programmer_CLI.exe" -c port=swd -w build/Release/light.elf -v -Rst
+```sh
+cmake --preset Release
+cmake --build --preset Release
 ```
 
-**接线**：SWDIO→PA13，SWCLK→PA14，GND→GND（3.3V 板子已供电可不接）。
+生成 `build/Release/light.elf` 和 `light.hex`。ST-LINK 通过 SWDIO（PA13）、SWCLK（PA14）和 GND 连接供电正常的开发板。使用 STM32CubeProgrammer 写入 ELF 并校验，或在 Windows 运行 `flash.bat`。可将 STM32_Programmer_CLI.exe 加入 PATH，或用环境变量 STM32_PROGRAMMER_CLI 指定完整文件路径。
 
-## 串口命令（115200 8N1）
+## 旧版板端汇总协议
 
-上电自动开始连续测量（约 1 秒一个滤波读数，LCD 同步显示）。
+网页使用 RAW，以下命令用于独立串口调试。板端 REF/MAT 和网页的等时间移板法采用不同流程。
 
 | 命令 | 说明 |
 |------|------|
@@ -167,31 +121,6 @@ RESULT_AIR,<斜率>,<截距>,<光速m/s>,<误差%>        # CALC 结果
 RESULT_MED,<厚度>,<t_ref>,<t_med>,<n>,<v_m/s>     # MAT 结果
 ```
 
-## 测量步骤
-
-### 空气光速（每点 ~7 秒）
-
-1. 传感器固定，前方放反射板（反光膜最佳，白纸亦可）
-2. 在 5~6 个不同距离（如 100/150/200/250/300mm）依次 `MEAS <距离>`
-3. `CALC` → 光速值 + 相对误差（典型 < 1%）
-4. 观察 `spr` 和 `sig`：`spr`<3mm 且 `sig` 数百 kcps 为优质数据点
-
-### 介质折射率
-
-1. **未放介质**时执行 `REF`（采空气参考）
-2. 光路中放入已知厚度 L 的介质（水槽/玻璃块，尽量贴住传感器）
-3. `MAT <L>` → 折射率 n + 介质光速
-4. `Δd` 异常（≤0 或 >0.7L）会报错并拒绝输出——此时检查目标选择
-
-### 建议介质
-
-| 介质 | 理论 n |
-|------|--------|
-| 水 | 1.333 |
-| 石蜡油 | 1.473 |
-| 亚克力 | 1.48~1.49 |
-| 冕牌玻璃 | 1.52 |
-
 ## 软件架构要点（开发者）
 
 - **软件 I2C（~330kHz 快速模式）**：规避 F103 硬件 I2C 著名 errata；SDA 方向切换用直接 CRL 寄存器写（~30 周期 vs GPIO_Init ~150 周期）；16 位寄存器地址（VL53L4CX 格式：regH, regL 大端）
@@ -201,13 +130,8 @@ RESULT_MED,<厚度>,<t_ref>,<t_med>,<n>,<v_m/s>     # MAT 结果
 - **C/C++ 混链**：main.c 纯 C，ULD 是 C++；接口层 `extern "C"`（vl53l4cx_sensor.h），链接 `-lstdc++ -lsupc++`
 - **XSHUT 复位**：L4_Init 里拉低 10ms → 拉高等 1.5s（数据手册要求 1.2s 启动）→ WaitDeviceBooted → DataInit → LONG 模式 → 200ms TB → StartMeasurement
 
-## 已知约束
 
-- Flash 75% / RAM 71%（含 2KB 栈检查 + 512B 堆检查）：功能已收敛，加新特性前先看余量
-- GPIO1（PA1）已预留中断输入但未启用——数据就绪用 I2C 轮询（每 ~200μs）；若要提速可改中断驱动
-- `VL53L4CX_MultiRangingData_t` 为静态全局（不在栈上），栈峰值来自 ULD 调用链，已验证 2KB 检查下无溢出
-
-## 上位机工具
+## 旧版 Python 上位机工具
 
 ```bash
 pip install pyserial numpy matplotlib

@@ -30,12 +30,17 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/files.cmake)
 
 # Add sources to executable/library
 target_sources(${PROJECT_NAME} PRIVATE
-  # User defined sources
+  "${CMAKE_CURRENT_SOURCE_DIR}/Src/usb_cdc.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/Libraries/STM32_USB_FS/src/usb_core.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/Libraries/STM32_USB_FS/src/usb_init.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/Libraries/STM32_USB_FS/src/usb_int.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/Libraries/STM32_USB_FS/src/usb_mem.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/Libraries/STM32_USB_FS/src/usb_regs.c"
 )
 
 # Add include directories
 target_include_directories(${PROJECT_NAME} PRIVATE
-  # User defined include directories
+  "${CMAKE_CURRENT_SOURCE_DIR}/Libraries/STM32_USB_FS/inc"
   "${CMAKE_CURRENT_SOURCE_DIR}/Inc"
   "${CMAKE_CURRENT_SOURCE_DIR}/VL53L4CX_ULD"
   "${CMAKE_CURRENT_SOURCE_DIR}/Libraries/CMSIS/CM3/CoreSupport"
